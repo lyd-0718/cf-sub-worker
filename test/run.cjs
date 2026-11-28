@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS}')
+  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -3539,17 +3539,20 @@ sec('89. 负载均衡节点组：Clash / sing-box / Shadowrocket 输出与 Profi
   ok(dev && dev.proxies[0] === '⚖️ 美西轮询' && dev.proxies.includes('🚀 节点选择') && dev.proxies.includes('⚖️ 美西哈希'), '非严格策略以目标负载均衡组为默认项并包含其它候选')
   ok(clashRefs(cd).length === 0, 'Clash 含负载均衡组时无悬空引用')
 
-  // 2) Profile 裁剪后只剩 1 个可见成员：正常输出且不破坏严格策略
+  // 2) Profile 裁剪后只剩 1 个可见成员：自动折叠为单节点，不输出 1 成员代理组
   const profOne = { id: 'p1', name: '单节点档案', own: ['dmit'], ups: 'all', regions: 'all', pols: 'all', policies: 'inherit' }
   const fOne = T.applyProfile(profOne, dualOwn, up, pols)
   const cdOne = yaml.load(T.genClash(false, fOne.up, fOne.policies, LIB, fOne.own, SET, [], up, groups))
-  const gOne = cdOne['proxy-groups'].find(g => g.name === '⚖️ 美西哈希')
+  const selOne = cdOne['proxy-groups'].find(g => g.name === '🚀 节点选择')
   const oaiOne = cdOne['proxy-groups'].find(g => g.name === '🤖 OpenAI')
-  ok(gOne && gOne.type === 'load-balance' && JSON.stringify(gOne.proxies) === '["US-DMIT"]', 'Profile 仅剩 1 个可见成员时正常输出单成员 load-balance 组')
-  ok(oaiOne && JSON.stringify(oaiOne.proxies) === '["⚖️ 美西哈希"]', '单可见成员时不破坏严格策略')
+  const devOne = cdOne['proxy-groups'].find(g => g.name === '⚙️ 开发者')
+  ok(!cdOne['proxy-groups'].some(g => g.name === '⚖️ 美西哈希' || g.name === '⚖️ 美西轮询'), 'Profile 仅剩 1 个可见成员时自动折叠，不生成 1 成员 load-balance 组')
+  ok(selOne && !selOne.proxies.includes('⚖️ 美西哈希') && !selOne.proxies.includes('⚖️ 美西轮询'), '折叠的节点组不加入「🚀 节点选择」')
+  ok(oaiOne && JSON.stringify(oaiOne.proxies) === '["US-DMIT"]', '严格策略指向折叠组时直接解析为唯一可见成员，语义等价')
+  ok(devOne && devOne.proxies[0] === 'US-DMIT' && !devOne.proxies.includes('⚖️ 美西哈希') && !devOne.proxies.includes('⚖️ 美西轮询'), '非严格策略以折叠成员为默认项且列表不含折叠组名')
   ok(!cdOne['proxy-groups'].some(g => g.name === '仅XHTTP组'), 'Profile 过滤后无成员的组自动省略，不生成空组')
-  ok(clashRefs(cdOne).length === 0, '单可见成员场景无悬空引用')
-  ok(T.strictLost(profOne, pols, groups).length === 0, '至少 1 个成员可见时 strictLost 不误报')
+  ok(clashRefs(cdOne).length === 0, '单可见成员折叠场景无悬空引用')
+  ok(T.strictLost(profOne, pols, groups).length === 0, '至少 1 个成员可见（含折叠）时 strictLost 不误报')
 
   // 3) Profile 裁剪后 0 个可见成员：绝不生成空组，严格策略按 rejectMissing 拒绝或回落
   const profNone = { id: 'p0', name: '无自建档案', own: [], ups: 'all', regions: 'all', pols: 'all', policies: 'inherit' }
@@ -3564,15 +3567,15 @@ sec('89. 负载均衡节点组：Clash / sing-box / Shadowrocket 输出与 Profi
   const lost0 = T.strictLost(profNone, pols, groups)
   ok(lost0.includes('🤖 OpenAI') && lost0.includes('🔒 严格默认回落'), 'strictLost 点名节点组全部成员被排除的严格策略')
 
-  // 4) sing-box 兼容输出：load-balance 映射为 urltest，剔除不兼容协议（xhttp）后不生成空组
+  // 4) sing-box 兼容输出：load-balance 映射为 urltest（tolerance: 150），剔除不兼容协议（xhttp）后不生成空组
   const sbText = T.genSB(up, pols, LIB, dualOwn, SET, [], up, groups)
   const sb = JSON.parse(sbText)
   const sbCh = sb.outbounds.find(o => o.tag === '⚖️ 美西哈希')
   const sbRr = sb.outbounds.find(o => o.tag === '⚖️ 美西轮询')
   const sbSel = sb.outbounds.find(o => o.tag === '🚀 节点选择')
   const sbOai = sb.outbounds.find(o => o.tag === '🤖 OpenAI')
-  ok(sbCh && sbCh.type === 'urltest' && sbCh.interval === '3m' && JSON.stringify(sbCh.outbounds) === '["US-DMIT","US-66Yun"]', 'sing-box 将 load-balance 兼容映射为 urltest（180s → 3m）')
-  ok(sbRr && sbRr.type === 'urltest' && sbRr.interval === '4m' && sbRr.url === 'https://cp.cloudflare.com/generate_204', 'sing-box 保留自定义 url 与 interval')
+  ok(sbCh && sbCh.type === 'urltest' && sbCh.interval === '3m' && sbCh.tolerance === 150 && JSON.stringify(sbCh.outbounds) === '["US-DMIT","US-66Yun"]', 'sing-box 将 load-balance 兼容映射为 urltest（180s → 3m，tolerance: 150）')
+  ok(sbRr && sbRr.type === 'urltest' && sbRr.interval === '4m' && sbRr.tolerance === 150 && sbRr.url === 'https://cp.cloudflare.com/generate_204', 'sing-box 保留自定义 url 与 interval 且 tolerance 为 150')
   ok(!sb.outbounds.some(o => o.tag === '仅XHTTP组'), 'sing-box 剔除不支持的 xhttp 后不生成空 urltest 组')
   ok(sbSel && sbSel.outbounds.includes('⚖️ 美西哈希') && sbOai && JSON.stringify(sbOai.outbounds) === '["⚖️ 美西哈希"]', 'sing-box 节点选择与策略正确引用兼容组')
   ok(sbOk('sing-box 负载均衡组兼容输出', sbText).length === 0, 'sing-box 输出通过完整 schema 校验')
@@ -3594,7 +3597,7 @@ sec('89. 负载均衡节点组：Clash / sing-box / Shadowrocket 输出与 Profi
   KV.policies = JSON.stringify(pols)
   const rendered = await T.renderSub(profOne, 'clash', { upstream: false }, null)
   const rd = yaml.load(rendered.body)
-  ok(rd['proxy-groups'].some(g => g.name === '⚖️ 美西哈希' && g.type === 'load-balance' && JSON.stringify(g.proxies) === '["US-DMIT"]'), 'renderSub 端到端加载 KV groups 并按 Profile 过滤')
+  ok(!rd['proxy-groups'].some(g => g.name === '⚖️ 美西哈希') && JSON.stringify(rd['proxy-groups'].find(g => g.name === '🤖 OpenAI').proxies) === '["US-DMIT"]', 'renderSub 端到端加载 KV groups 并在单可见成员时自动折叠为单节点')
   restore()
 }
 
@@ -3676,6 +3679,196 @@ sec('91. DNS 默认国内 DoH 更新与自动选择健康检查降噪')
   const ui = T.adminHTML(true, true)
   ok(/function grpCardInner/.test(ui) && /window\.editGroup/.test(ui), '管理端包含负载均衡节点组卡片与编辑弹窗')
   ok(!/value=['"]fallback['"]|v:\s*['"]fallback['"]/.test(ui), '管理端 UI 不提供 fallback 节点组选项')
+  restore()
+}
+
+sec('92. 复审加固：组引用保护、单成员折叠、节点选择顺序、名称冲突、Hy2 校验与 URL/tolerance')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes'])
+  const dualOwn = {
+    dmit: { name: '美西-DMIT', type: 'anytls', s: 'dmit.example.com', p: 8443, u: 'pass-dmit', sni: 'dmit.example.com' },
+    yun66: { name: '美西-66Yun', type: 'anytls', s: '66yun.example.com', p: 8443, u: 'pass-66yun', sni: '66yun.example.com' },
+    xonly: { name: '美西-XHTTP', type: 'vless', s: 'xh.example.com', p: 443, u: UUID0, sni: 'www.bing.com', pk: PKX, sid: 'ab12', net: 'xhttp', flow: '' }
+  }
+  const grpA = { id: 'us_lb', name: '⚖️ 美西均衡', members: ['own:dmit', 'own:yun66'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true }
+  const grpMix = { id: 'mix_lb', name: '⚖️ 混编均衡', members: ['own:dmit', 'own:xonly'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true }
+
+  KV.nodes = JSON.stringify(dualOwn)
+  KV.groups = JSON.stringify([grpA])
+  KV.policies = JSON.stringify([
+    { id: 'ai', name: '🤖 AI 服务', target: 'grp:us_lb', strict: true, rejectMissing: true, enabled: true, presets: ['ai'], domains: [] }
+  ])
+  KV.profiles = JSON.stringify([
+    { id: 'main', name: '主订阅', token: 'm'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' },
+    { id: 'vip', name: '同事订阅', token: 'v'.repeat(24), enabled: true, own: ['dmit'], ups: 'all', regions: 'all', pols: 'all',
+      policies: [{ id: 'custom1', name: '🎯 专属策略', target: ['grp:us_lb'], strict: true, rejectMissing: true, enabled: true, presets: [], domains: ['vip.example.com'] }], mode: 'whitelist' }
+  ])
+  KV.chains = JSON.stringify([
+    { id: 'c1', name: '🔗 均衡链', via: 'grp:us_lb', out: up[0].key, enabled: true }
+  ])
+
+  // M2: 删除和停用被全局策略、Profile 专属策略、链式代理引用的节点组均被拦截
+  let r = await call70('/api/groups', { act: 'del', id: 'us_lb' })
+  ok(r.status === 400 && /仍被引用/.test(r.body.msg) && /🤖 AI 服务/.test(r.body.msg) && /同事订阅\/🎯 专属策略/.test(r.body.msg) && /🔗 均衡链/.test(r.body.msg), 'M2: 删除仍被引用的节点组被拦截并列出全部引用方')
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.status === 400 && /仍被引用/.test(r.body.msg) && /停用/.test(r.body.msg), 'M2: toggle 停用仍被引用的节点组被拦截')
+  r = await call70('/api/groups', { act: 'save', id: 'us_lb', name: '⚖️ 美西均衡', members: ['own:dmit', 'own:yun66'], enabled: false })
+  ok(r.status === 400 && /仍被引用/.test(r.body.msg), 'M2: 通过 save(enabled:false) 停用仍被引用的节点组同样被拦截')
+
+  // 逐一解除引用：仅剩 Profile 策略引用仍拦，仅剩链式代理引用仍拦，全解除后可停用和删除
+  KV.policies = JSON.stringify([{ id: 'ai', name: '🤖 AI 服务', target: 'own:dmit', strict: true, enabled: true, presets: ['ai'], domains: [] }])
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.status === 400 && /同事订阅\/🎯 专属策略/.test(r.body.msg), 'M2: 仅剩 Profile 专属策略引用时停用仍被拦截')
+  KV.profiles = JSON.stringify([
+    { id: 'main', name: '主订阅', token: 'm'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' }
+  ])
+  r = await call70('/api/groups', { act: 'del', id: 'us_lb' })
+  ok(r.status === 400 && /🔗 均衡链/.test(r.body.msg), 'M2: 仅剩链式代理引用时删除仍被拦截')
+  KV.chains = JSON.stringify([])
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.status === 200 && r.body.groups[0].enabled === false, 'M2: 解除全部引用后可停用节点组')
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.status === 200 && r.body.groups[0].enabled === true, 'M2: 已停用节点组可正常重新启用')
+
+  // M2 UI 静态断言：严格模式选中 grp:<id> 时默认勾选 rejectMissing
+  const ui = T.adminHTML(true, true)
+  ok(/prmTouched/.test(ui) && /startsWith\('grp:'\)/.test(ui) && /setPrm\(true\)/.test(ui), 'M2: 管理端策略弹窗具备 strict + grp:* 自动勾选 rejectMissing 逻辑')
+
+  // S4: 单成员折叠在 Clash / sing-box / Shadowrocket 与 resolveTarget / resolveChains 中的一致行为
+  const groupsS4 = [grpA, grpMix]
+  const polsS4 = [
+    { id: 'oai', name: '🤖 OpenAI', target: 'grp:us_lb', strict: true, rejectMissing: true, enabled: true, presets: ['openai'], domains: [] },
+    { id: 'dev', name: '⚙️ 开发者', target: 'grp:us_lb', strict: false, enabled: true, presets: ['dev'], domains: [] },
+    { id: 'mix', name: '🧪 混编策略', target: 'grp:mix_lb', strict: true, rejectMissing: true, enabled: true, presets: [], domains: ['mix.example.com'] },
+    { id: 'dup', name: '🧪 折叠去重', target: ['grp:us_lb', 'own:dmit'], strict: true, rejectMissing: true, enabled: true, presets: [], domains: ['dup.example.com'] }
+  ]
+  const chainsS4 = [{ id: 'ch1', name: '🔗 折叠中转链', via: 'grp:us_lb', out: up[0].key, enabled: true }]
+  const oneOwn = { dmit: dualOwn.dmit }
+
+  // resolveTarget 直接测试（resolveGroups 结果 & 原始 KV groups 均支持单成员折叠）
+  const rgOne = T.resolveGroups(groupsS4, oneOwn)
+  ok(rgOne.length === 2 && rgOne[0].collapsed === true && rgOne[0].target === '美西-DMIT', 'S4: resolveGroups 标记 1 成员组 collapsed 并设置 target 为唯一成员名')
+  ok(T.resolveTarget('grp:us_lb', [], oneOwn, null, true, rgOne) === '美西-DMIT', 'S4: resolveTarget（经 resolveGroups）1 成员折叠返回唯一节点名')
+  ok(T.resolveTarget('grp:us_lb', [], oneOwn, null, true, groupsS4) === '美西-DMIT', 'S4: resolveTarget（直接传原始 KV groups）1 成员折叠返回唯一节点名')
+  ok(T.resolveTarget('grp:us_lb', [], dualOwn, null, true, groupsS4) === '⚖️ 美西均衡', 'S4: resolveTarget 2 成员保持返回组名')
+  ok(T.resolveTarget('grp:us_lb', [], {}, null, true, groupsS4) === 'REJECT', 'S4: resolveTarget 0 成员 + rejectMissing 返回 REJECT')
+  ok(T.resolveTarget('grp:us_lb', [], {}, null, false, groupsS4) === '🚀 节点选择', 'S4: resolveTarget 0 成员无 rejectMissing 回落到节点选择')
+
+  // Clash 1 成员折叠（含链式 dialer-proxy 折叠与多目标去重）
+  const clOne = yaml.load(T.genClash(false, up, polsS4, LIB, oneOwn, SET, chainsS4, up, groupsS4))
+  ok(!clOne['proxy-groups'].some(g => g.name === '⚖️ 美西均衡' || g.type === 'load-balance'), 'S4/Clash: 单成员组不生成 load-balance 组')
+  ok(!clOne['proxy-groups'].find(g => g.name === '🚀 节点选择').proxies.includes('⚖️ 美西均衡'), 'S4/Clash: 单成员组不加入「🚀 节点选择」')
+  ok(JSON.stringify(clOne['proxy-groups'].find(g => g.name === '🤖 OpenAI').proxies) === '["美西-DMIT"]', 'S4/Clash: 严格策略直接指向唯一可见成员')
+  ok(JSON.stringify(clOne['proxy-groups'].find(g => g.name === '🧪 折叠去重').proxies) === '["美西-DMIT"]', 'S4/Clash: 折叠后与显式同节点目标自动去重')
+  const clDevOne = clOne['proxy-groups'].find(g => g.name === '⚙️ 开发者')
+  ok(clDevOne && clDevOne.proxies[0] === '美西-DMIT' && !clDevOne.proxies.includes('⚖️ 美西均衡'), 'S4/Clash: 非严格策略默认指向唯一成员且不含折叠组名')
+  const clChainOne = clOne.proxies.find(x => x.name === '🔗 折叠中转链')
+  ok(clChainOne && clChainOne['dialer-proxy'] === '美西-DMIT', 'S4/Clash: 链式代理中转指向折叠组时直接指向唯一成员')
+  ok(clashRefs(clOne).length === 0, 'S4/Clash: 折叠后无任何悬空引用')
+
+  // sing-box 1 成员折叠（包含协议裁剪后只剩 1 成员的 mix_lb！）
+  const sbOneText = T.genSB(up, polsS4, LIB, oneOwn, SET, chainsS4, up, groupsS4)
+  const sbOne = JSON.parse(sbOneText)
+  ok(!sbOne.outbounds.some(o => o.tag === '⚖️ 美西均衡'), 'S4/sing-box: 单成员组不生成 urltest 组')
+  ok(!sbOne.outbounds.find(o => o.tag === '🚀 节点选择').outbounds.includes('⚖️ 美西均衡'), 'S4/sing-box: 单成员组不加入「🚀 节点选择」')
+  ok(JSON.stringify(sbOne.outbounds.find(o => o.tag === '🤖 OpenAI').outbounds) === '["美西-DMIT"]', 'S4/sing-box: 严格策略直接解析为唯一可见成员')
+  ok(!sbOne.outbounds.find(o => o.tag === '⚙️ 开发者').outbounds.includes('⚖️ 美西均衡'), 'S4/sing-box: 非严格策略不含折叠组名')
+  ok(sbOne.outbounds.find(o => o.tag === '🔗 折叠中转链').detour === '美西-DMIT', 'S4/sing-box: 链式 detour 指向折叠后的唯一成员')
+  ok(sbOk('S4/sing-box 单成员折叠', sbOneText).length === 0, 'S4/sing-box: 折叠后通过完整 schema 校验')
+  // 全量节点下 mix_lb 含 xhttp：sing-box 剔除 xhttp 后只剩 dmit → 自动折叠！
+  const sbMixText = T.genSB(up, polsS4, LIB, dualOwn, SET, [], up, groupsS4)
+  const sbMix = JSON.parse(sbMixText)
+  ok(!sbMix.outbounds.some(o => o.tag === '⚖️ 混编均衡'), 'S4/sing-box: 剔除不支持的 xhttp 后仅剩 1 成员自动折叠，不生成 1 成员 urltest')
+  ok(JSON.stringify(sbMix.outbounds.find(o => o.tag === '🧪 混编策略').outbounds) === '["美西-DMIT"]', 'S4/sing-box: 协议裁剪触发折叠后策略直接指向剩余成员')
+  ok(sbOk('S4/sing-box 协议裁剪折叠', sbMixText).length === 0, 'S4/sing-box: 协议裁剪折叠通过校验')
+
+  // Shadowrocket 1 成员折叠（含单成员档案与 xhttp 裁剪后仅剩 1 成员）
+  const srOne = T.genSR(false, up, polsS4, LIB, oneOwn, SET, [], up, groupsS4)
+  ok(!srOne.includes('⚖️ 美西均衡 ='), 'S4/Shadowrocket: 单成员组不生成 url-test 组')
+  const srSelLine = srOne.split('\n').find(l => l.startsWith('🚀 节点选择 ='))
+  ok(srSelLine && !srSelLine.includes('⚖️ 美西均衡'), 'S4/Shadowrocket: 单成员组不加入「🚀 节点选择」')
+  ok(srOne.includes('🤖 OpenAI = select, 美西-DMIT'), 'S4/Shadowrocket: 严格策略直接指向唯一可见成员')
+  ok(srOne.includes('⚙️ 开发者 = select, 美西-DMIT, 🚀 节点选择, DIRECT'), 'S4/Shadowrocket: 非严格策略默认指向唯一成员')
+  const srMix = T.genSR(false, up, polsS4, LIB, dualOwn, SET, [], up, groupsS4)
+  ok(!srMix.includes('⚖️ 混编均衡 =') && srMix.includes('🧪 混编策略 = select, 美西-DMIT'), 'S4/Shadowrocket: 剔除不支持的 xhttp 后仅剩 1 成员同样自动折叠')
+
+  // S3: 「🚀 节点选择」默认项保持单节点优先，负载均衡组排在自有节点之后
+  const clFull = yaml.load(T.genClash(false, up, polsS4, LIB, dualOwn, SET, [], up, groupsS4))
+  const clSel = clFull['proxy-groups'].find(g => g.name === '🚀 节点选择').proxies
+  ok(clSel[0] === '美西-DMIT', 'S3/Clash: 「🚀 节点选择」首位保持单个自有节点（美西-DMIT）')
+  ok(clSel.indexOf('⚖️ 美西均衡') > clSel.indexOf('美西-XHTTP') && clSel.indexOf('⚖️ 美西均衡') < clSel.indexOf(up[0].name), 'S3/Clash: 负载均衡组排在自有节点之后、机场节点之前')
+  ok(JSON.stringify(clFull['proxy-groups'].find(g => g.name === '🤖 OpenAI').proxies) === '["⚖️ 美西均衡"]', 'S3/Clash: 显式指向 grp:* 的策略仍直接使用负载均衡组')
+  const sbSelFull = sbMix.outbounds.find(o => o.tag === '🚀 节点选择').outbounds
+  ok(sbSelFull[0] === '美西-DMIT' && sbSelFull.indexOf('⚖️ 美西均衡') > sbSelFull.indexOf('美西-66Yun'), 'S3/sing-box: 「🚀 节点选择」首位为单自有节点，负载均衡组排在自有节点之后')
+  const srSelFull = srMix.split('\n').find(l => l.startsWith('🚀 节点选择 =')).split(',').map(s => s.trim())
+  ok(srSelFull[1] === '美西-DMIT' && srSelFull.indexOf('⚖️ 美西均衡') > srSelFull.indexOf('美西-66Yun'), 'S3/Shadowrocket: 「🚀 节点选择」首位为单自有节点，负载均衡组排在自有节点之后')
+
+  // S5: 名称冲突双向校验 + 内置地区组名 + mihomo 新增保留名
+  KV.groups = JSON.stringify([grpA])
+  KV.policies = JSON.stringify([{ id: 'ai', name: '🤖 AI 服务', target: 'own:dmit', strict: true, enabled: true, presets: ['ai'], domains: [] }])
+  KV.profiles = JSON.stringify([
+    { id: 'main', name: '主订阅', token: 'm'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' },
+    { id: 'vip', name: '同事订阅', token: 'v'.repeat(24), enabled: true, own: ['dmit'], ups: 'all', regions: 'all', pols: 'all',
+      policies: [{ id: 'custom1', name: '🎯 专属策略', target: 'own:dmit', strict: false, enabled: true, presets: [], domains: ['vip.example.com'] }], mode: 'whitelist' }
+  ])
+  for (const resName of ['GLOBAL', 'PASS', 'REJECT-DROP', 'COMPATIBLE', 'global', 'pass']) {
+    r = await call70('/api/groups', { act: 'save', name: resName, members: ['own:dmit', 'own:yun66'] })
+    ok(r.status === 400 && /保留/.test(r.body.msg), `S5: 拒绝保留名「${resName}」`)
+  }
+  for (const regName of ['🇭🇰 香港', '🇺🇸 美国', '🇯🇵 日本', '🇸🇬 新加坡', '🇹🇼 台湾', '🇪🇺 欧洲', '🌐 其他']) {
+    r = await call70('/api/groups', { act: 'save', name: regName, members: ['own:dmit', 'own:yun66'] })
+    ok(r.status === 400 && /地区组/.test(r.body.msg), `S5: 拒绝与内置地区组「${regName}」重名`)
+  }
+  r = await call70('/api/groups', { act: 'save', name: '🤖 AI 服务', members: ['own:dmit', 'own:yun66'] })
+  ok(r.status === 400 && /分流策略/.test(r.body.msg), 'S5: 拒绝组名与全局策略重名')
+  r = await call70('/api/groups', { act: 'save', name: '🎯 专属策略', members: ['own:dmit', 'own:yun66'] })
+  ok(r.status === 400 && /同事订阅/.test(r.body.msg) && /专属策略/.test(r.body.msg), 'S5: 拒绝组名与 Profile 专属策略重名')
+  // 反向：保存策略（全局和 Profile 级）不得与现有节点组重名
+  r = await call70('/api/policies', { policies: [{ id: 'x', name: '⚖️ 美西均衡', target: 'all', presets: [], domains: ['a.example.com'] }] })
+  ok(r.status === 400 && /负载均衡节点组重名/.test(r.body.msg), 'S5: 保存全局策略时拒绝与现有节点组重名')
+  r = await call70('/api/policies', { pf: 'vip', policies: [{ id: 'x', name: '⚖️ 美西均衡', target: 'all', presets: [], domains: ['a.example.com'] }] })
+  ok(r.status === 400 && /负载均衡节点组重名/.test(r.body.msg), 'S5: 保存 Profile 专属策略时拒绝与现有节点组重名')
+  r = await call70('/api/profiles', { profiles: [
+    { id: 'main', name: '主订阅', token: 'm'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all',
+      policies: [{ id: 'x', name: '⚖️ 美西均衡', target: 'all', presets: [], domains: ['a.example.com'] }], mode: 'whitelist' }
+  ] })
+  ok(r.status === 400 && /负载均衡节点组重名/.test(r.body.msg), 'S5: /api/profiles 保存专属策略时同样拒绝与现有节点组重名')
+
+  // S2 & Minor: Hy2 默认开启证书校验、显式 insecure/ins 才跳过；URL 禁止英文逗号；sing-box tolerance=150
+  const hyOwn = {
+    hyDef: { name: '美西-Hy2默认', type: 'hysteria2', s: 'at2.example.com', p: 443, u: 'hy-pass-1', sni: 'at2.example.com' },
+    hyIns: { name: '美西-Hy2跳过', type: 'hysteria2', s: 'self.example.com', p: 443, u: 'hy-pass-2', sni: 'self.example.com', insecure: true },
+    hyIns2: { name: '美西-Hy2Ins', type: 'hysteria2', s: 'self2.example.com', p: 443, u: 'hy-pass-3', sni: 'self2.example.com', ins: true }
+  }
+  const clHy = yaml.load(T.genClash(false, [], [], LIB, hyOwn, SET))
+  ok(clHy.proxies.find(x => x.name === '美西-Hy2默认')['skip-cert-verify'] === false, 'S2/Clash: 自有 Hy2 默认 skip-cert-verify: false')
+  ok(clHy.proxies.find(x => x.name === '美西-Hy2跳过')['skip-cert-verify'] === true, 'S2/Clash: 自有 Hy2 显式 insecure: true 时 skip-cert-verify: true')
+  ok(clHy.proxies.find(x => x.name === '美西-Hy2Ins')['skip-cert-verify'] === true, 'S2/Clash: 自有 Hy2 显式 ins: true 时 skip-cert-verify: true')
+  ok(T.ownToSB(hyOwn.hyDef).tls.insecure === false, 'S2/sing-box: 自有 Hy2 默认 tls.insecure: false')
+  ok(T.ownToSB(hyOwn.hyIns).tls.insecure === true && T.ownToSB(hyOwn.hyIns2).tls.insecure === true, 'S2/sing-box: 自有 Hy2 显式 insecure/ins: true 时 tls.insecure: true')
+  const srHy = T.genSR(false, [], [], LIB, hyOwn, SET)
+  const srHyDef = srHy.split('\n').find(l => l.startsWith('美西-Hy2默认 ='))
+  const srHyIns = srHy.split('\n').find(l => l.startsWith('美西-Hy2跳过 ='))
+  ok(srHyDef && !/insecure=true/.test(srHyDef), 'S2/Shadowrocket: 自有 Hy2 默认不输出 insecure=true')
+  ok(srHyIns && /insecure=true/.test(srHyIns), 'S2/Shadowrocket: 自有 Hy2 显式 insecure: true 时输出 insecure=true')
+  const hyLinkDef = T.shareLink({ name: '美西-Hy2默认', own: true, o: hyOwn.hyDef })
+  const hyLinkIns = T.shareLink({ name: '美西-Hy2跳过', own: true, o: hyOwn.hyIns })
+  ok(!/insecure=1/.test(hyLinkDef) && T.shareToOwn(hyLinkDef).node.ins === false, 'S2/shareLink: 自有 Hy2 默认不带 insecure=1 且回环解析为 ins=false')
+  ok(/insecure=1/.test(hyLinkIns) && T.shareToOwn(hyLinkIns).node.ins === true, 'S2/shareLink: 自有 Hy2 显式 insecure 带 insecure=1 且回环解析为 ins=true')
+  // /api/own 持久化 Hy2 的 insecure/ins 开关
+  KV.groups = JSON.stringify([])
+  KV.policies = JSON.stringify([{ id: 'safe', name: 'Safe', target: 'all', presets: [], domains: ['safe.example.com'] }])
+  KV.profiles = JSON.stringify([{ id: 'main', name: '主订阅', token: 'm'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' }])
+  r = await call70('/api/own', { own: { h1: hyOwn.hyDef, h2: hyOwn.hyIns } })
+  ok(r.status === 200 && !r.body.own.h1.ins && r.body.own.h2.ins === true, 'S2: /api/own 默认校验证书并正确持久化 Hy2 insecure 开关')
+
+  // Minor: 健康检查 URL 禁止英文逗号
+  KV.nodes = JSON.stringify(dualOwn)
+  r = await call70('/api/groups', { act: 'save', name: '⚖️ 逗号URL', members: ['own:dmit', 'own:yun66'], url: 'http://x.example/a,b' })
+  ok(r.status === 400 && /逗号/.test(r.body.msg), 'Minor: /api/groups 拒绝含英文逗号的健康检查 URL')
+  const rgBadUrl = T.resolveGroups([{ id: 'g_comma', name: '⚖️ 脏URL', members: ['own:dmit', 'own:yun66'], url: 'http://x.example/a,b', interval: 180, enabled: true }], dualOwn)
+  ok(rgBadUrl[0].url === T.DEFAULT_GROUP_URL, 'Minor: resolveGroups 对历史含逗号的脏 URL 自动回退为默认安全 URL')
+
   restore()
 }
 

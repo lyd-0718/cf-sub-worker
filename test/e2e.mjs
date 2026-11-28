@@ -102,6 +102,21 @@ try {
     delOwn(k); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 3)
     return { '链接解析填表': filled, '按 AnyTLS 保存且校验证书': n && n.type === 'anytls' && !n.ins,
       '删除后恢复': document.querySelectorAll('.uplist.own .up').length === 3 }`)
+  await step('自有节点：Hysteria2 默认校验证书，导入含 insecure=1 链接时切换跳过', `editOwn(null); await __until(__top); const m = __top()
+    m.querySelector('#oimp').value = 'hysteria2://hy2-e2e-pass@hy2.example.com:443?sni=hy2.example.com#E2E-Hy2-Safe'
+    m.querySelector('#oimpb').click(); await __until(() => m.querySelector('#on').value === 'E2E-Hy2-Safe')
+    const safeSel = !m.querySelector('#fins').hidden && m.querySelector('#oins').dataset.v === '0'
+    await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 4)
+    const k1 = Object.keys(OWN.own).find(x => OWN.own[x].name === 'E2E-Hy2-Safe'); const n1 = OWN.own[k1]
+    delOwn(k1); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 3)
+    editOwn(null); await __until(__top); const m2 = __top()
+    m2.querySelector('#oimp').value = 'hysteria2://hy2-e2e-pass@self.example.com:443?sni=self.example.com&insecure=1#E2E-Hy2-Ins'
+    m2.querySelector('#oimpb').click(); await __until(() => m2.querySelector('#on').value === 'E2E-Hy2-Ins')
+    const insSel = m2.querySelector('#oins').dataset.v === '1'
+    await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 4)
+    const k2 = Object.keys(OWN.own).find(x => OWN.own[x].name === 'E2E-Hy2-Ins'); const n2 = OWN.own[k2]
+    delOwn(k2); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 3)
+    return { 'Hy2 显示证书开关且默认校验': safeSel, '默认保存不跳过校验': n1 && n1.type === 'hysteria2' && !n1.ins, '含 insecure=1 切到跳过校验': insSel && n2 && n2.ins === true }`)
   await step('自有节点：WebSocket 传输切换表单字段并能保存', `editOwn(null); await __until(__top); const m = __top()
     m.querySelector('#onet .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="ws"]').click(); await __w(50)
     const swapped = m.querySelector('#fr').hidden && !m.querySelector('#fw').hidden
@@ -114,11 +129,21 @@ try {
     return { '选 WebSocket 后显示路径而不是 Reality 公钥': swapped, '按 ws 保存': n.net === 'ws' && n.path === '/ws' && !n.pk, '列表里显示为 VLESS WS': label }`)
   await step('自有节点表单校验', `editOwn(null); await __until(__top); const m = __top(); m.querySelector('#on').value = 'x'; m.querySelector('#os').value = 'a.example'; m.querySelector('#op').value = '99999'
     await __ok(); const e = (m.querySelector('.ferr') || {}).textContent || ''; await __close(); return /1-65535/.test(e)`)
-  await step('负载均衡节点组：新建、停用、编辑并删除', `editGroup(null); await __until(__top); const m = __top()
+  await step('负载均衡节点组：新建、校验冲突与逗号 URL、停用、编辑并删除', `editGroup(null); await __until(__top); const m = __top()
     m.querySelector('#gn').value = '⚖️ E2E轮询'; await __ok()
     const missErr = (m.querySelector('.ferr') || {}).textContent || ''
     m.querySelector('#gm .chip[data-v="own:usV2"]').click()
     m.querySelector('#gm .chip[data-v="own:usGoogle"]').click()
+    m.querySelector('#gn').value = 'GLOBAL'; await __ok()
+    const resErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#gn').value = '🇺🇸 美国'; await __ok()
+    const regErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#gn').value = '🤖 OpenAI'; await __ok()
+    const polErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#gn').value = '⚖️ E2E轮询'
+    m.querySelector('#gu').value = 'http://x.example/a,b'; await __ok()
+    const commaUrlErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#gu').value = 'http://www.gstatic.com/generate_204'
     m.querySelector('#gs .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="round-robin"]').click(); await __w(50)
     m.querySelector('#gi').value = '240'
     await __ok(); await __until(() => document.querySelectorAll('.uplist.grp .up').length === 2)
@@ -126,7 +151,7 @@ try {
     const sw = document.querySelector('.uplist.grp .up[data-id="' + g.id + '"] .sw')
     sw.click(); await __until(() => sw.closest('.up').classList.contains('off'))
     delGroup(g.id); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.grp .up').length === 1)
-    return { '缺成员就地报错': /至少选择/.test(missErr), '保存为轮询且 240s': g && g.strategy === 'round-robin' && g.interval === 240, '停用即时生效': true, '删除后恢复': document.querySelectorAll('.uplist.grp .up').length === 1 }`)
+    return { '缺成员就地报错': /至少选择/.test(missErr), '保留名 GLOBAL 被拒': /保留/.test(resErr), '地区组名被拒': /地区组/.test(regErr), '策略重名被拒': /分流策略/.test(polErr), 'URL 含逗号被拒': /逗号/.test(commaUrlErr), '保存为轮询且 240s': g && g.strategy === 'round-robin' && g.interval === 240, '停用即时生效': true, '删除后恢复': document.querySelectorAll('.uplist.grp .up').length === 1 }`)
   await step('链式代理编辑弹窗', `editChain('c1'); await __until(__top); const t = __top().textContent; await __close(); return /中转/.test(t) && /落地/.test(t)`)
   await step('主题切换', `const t = () => document.documentElement.dataset.theme
     cycleTheme(); const l = t() + '/' + localStorage.getItem('theme'); cycleTheme(); const d = t() + '/' + localStorage.getItem('theme'); cycleTheme()
@@ -148,8 +173,18 @@ try {
       r[f] = m.querySelector('#pvc').textContent.length > 200
     }
     const sb = m.querySelector('#pvc').textContent; m.querySelector('#pvf button[data-f="singbox"]').click(); await __until(() => m.querySelector('#pvc').textContent.trim().startsWith('{'))
-    let json = false; try { JSON.parse(m.querySelector('#pvc').textContent); json = true } catch (e) {}
-    await __close(); return { Clash: r.clash, Shadowrocket: r.shadowrocket, 'sing-box 是合法 JSON': json, '通用格式已解码': r.share && /:\\/\\//.test(sb) }`)
+    let json = false, sbObj = null; try { sbObj = JSON.parse(m.querySelector('#pvc').textContent); json = true } catch (e) {}
+    const sbSel = sbObj && sbObj.outbounds.find(o => o.tag === '🚀 节点选择')
+    const sbLb = sbObj && sbObj.outbounds.find(o => o.tag === '⚖️ 美西均衡')
+    await __close()
+    // 手机订阅（只有 usV2 可见）单成员组应自动折叠，不出现在预览配置中
+    previewSub(1); await __until(() => __top() && __top().querySelector('#pvc').dataset.f === 'clash', 6000)
+    const phoneClash = __top().querySelector('#pvc').textContent
+    await __close()
+    return { Clash: r.clash, Shadowrocket: r.shadowrocket, 'sing-box 是合法 JSON': json, '通用格式已解码': r.share && /:\\/\\//.test(sb),
+      '节点选择默认首位为单自有节点': sbSel && sbSel.outbounds[0] === '美西-Reality' && sbSel.outbounds.indexOf('⚖️ 美西均衡') > sbSel.outbounds.indexOf('香港-Hy2'),
+      'sing-box urltest 组 tolerance 为 150': sbLb && sbLb.type === 'urltest' && sbLb.tolerance === 150,
+      '单可见成员订阅自动折叠组': !phoneClash.includes('⚖️ 美西均衡') }`)
   await step('预览切格式不闪：逐帧采样，布局一丝不动、内容从不清空', `previewSub(0)
     await __until(() => __top() && __top().querySelector('#pvc').dataset.f === 'clash', 6000)
     const m = __top(), pre = m.querySelector('#pvc'), st = m.querySelector('#pvs')
@@ -213,6 +248,39 @@ try {
       'IP 落到兜底并说明': /兜底/.test(ip) && /IP/.test(ip), 'IPv4 命中策略': /E2E/.test(i4) && /IP-CIDR/.test(i4),
       'IPv6 网段命中策略': /E2E/.test(i6) && /IP-CIDR6/.test(i6) }`)
   await step('删除新策略', `const i = POL.policies.findIndex(p => p.name === '🧪 E2E'); delPol(i); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('#pollist .pol').length === 12); return true`)
+  await step('严格策略选节点组默认勾选目标缺失拒绝 + 策略组重名拦截 + 引用组删除/停用保护', `editPol(null); await __until(__top); const m = __top()
+    m.querySelector('#pn').value = '⚖️ 美西均衡'
+    m.querySelector('#pd').value = 'grp-ref.example'
+    await __ok()
+    const dupErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#pn').value = '🧪 严格均衡'
+    m.querySelector('#pt .selb').click(); await __w(50)
+    document.querySelector('.selp.portal .selo[data-v="all"]').click()
+    document.querySelector('.selp.portal .selo[data-v="grp:us_lb"]').click(); await __w(50)
+    m.querySelector('#ps').click(); await __w(30)
+    const autoOn = m.querySelector('#prm').dataset.on === '1'
+    // 用户仍可手动取消勾选 rejectMissing
+    m.querySelector('#prm').click(); await __w(30)
+    const manualOff = m.querySelector('#prm').dataset.on === '0'
+    // 再次勾回开启以便保存并测试引用保护
+    m.querySelector('#prm').click(); await __w(30)
+    await __ok(); await __until(() => document.querySelectorAll('#pollist .pol').length === 13)
+    // 回到节点页，尝试停用和删除被引用的 us_lb：均被拦截
+    go('node'); await __until(() => document.querySelector('.uplist.grp .up[data-id="us_lb"]'))
+    const sw = document.querySelector('.uplist.grp .up[data-id="us_lb"] .sw')
+    sw.click(); await __until(() => /仍被引用/.test(__toast()))
+    const toggleErr = __toast()
+    await __until(() => !document.querySelector('.uplist.grp .up[data-id="us_lb"]').classList.contains('off'))
+    delGroup('us_lb'); await __until(__top); const dm = __top(); await __ok()
+    const delErr = (dm.querySelector('.ferr') || {}).textContent || ''
+    await __close()
+    // 回到策略页清理测试策略
+    go('pol'); await __until(() => document.querySelectorAll('#pollist .pol').length === 13)
+    const idx = POL.policies.findIndex(p => p.name === '🧪 严格均衡')
+    delPol(idx); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('#pollist .pol').length === 12)
+    return { '策略与节点组重名就地报错': /负载均衡节点组重名/.test(dupErr), '严格模式+节点组自动勾选缺失拒绝': autoOn,
+      '允许用户手动关闭缺失拒绝': manualOff, '停用被引用节点组被拦截': /仍被引用/.test(toggleErr) && /严格均衡/.test(toggleErr),
+      '删除被引用节点组在弹窗内拦截': /仍被引用/.test(delErr) && /严格均衡/.test(delErr) }`)
   await step('切到某份订阅并改为专属、再改回继承', `document.querySelector('#pfsel .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="phone"]').click()
     await __until(() => PF === 'phone' && POL && document.querySelector('#pollist'))
     detachPol(); await __until(__top); await __ok(); await __until(() => POL && POL.inherit === false)
