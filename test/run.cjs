@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk}')
+  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -566,7 +566,7 @@ sec('18. 源码不含站点信息（开源前置检查）')
 
   // 具体值一旦写进代码，仓库公开就等于泄露。
   // 白名单：保留网段、公共 DNS、文档示例段，以及各段字符全同的明显占位符。
-  const SAFE_IP = /^(0\.|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|203\.0\.113\.|198\.51\.100\.|192\.0\.2\.|1\.1\.1\.1|8\.8\.8\.8|223\.5\.5\.5|119\.29\.29\.29|240\.0\.0\.0)/
+  const SAFE_IP = /^(0\.|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|203\.0\.113\.|198\.51\.100\.|192\.0\.2\.|1\.1\.1\.1|8\.8\.8\.8|223\.5\.5\.5|119\.29\.29\.29|1\.12\.12\.12|240\.0\.0\.0)/
   const placeholderUUID = u => u.split('-').every(seg => /^(.)\1*$/.test(seg))
 
   const hex32 = (all.match(/\b[0-9a-f]{32}\b/g) || [])
@@ -3416,6 +3416,266 @@ sec('87. 严格策略可选择在目标缺失时拒绝')
   const restore = keep70(['policies'])
   const saved = await apiCall('/api/policies', { policies: [p] })
   ok(saved.status === 200 && saved.body.policies[0].rejectMissing === true, '策略 API 保存目标缺失时拒绝选项')
+  restore()
+}
+
+sec('88. 负载均衡节点组：CRUD、校验、悬空保护与备份恢复')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes'])
+  const dualOwn = {
+    dmit: { name: 'US-DMIT', type: 'anytls', s: 'dmit.example.com', p: 8443, u: 'pass-dmit', sni: 'dmit.example.com' },
+    yun66: { name: 'US-66Yun', type: 'anytls', s: '66yun.example.com', p: 8443, u: 'pass-66yun', sni: '66yun.example.com' }
+  }
+  KV.nodes = JSON.stringify(dualOwn)
+  KV.policies = JSON.stringify([{ id: 'ai', name: '🤖 AI', target: 'all', strict: true, enabled: true, presets: ['ai'], domains: [] }])
+  KV.profiles = JSON.stringify([{ id: 'm', name: '主订阅', token: 'g'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' }])
+  delete KV.groups
+  delete KV.chains
+
+  // 默认为空，向后兼容旧 KV
+  let r = await call70('/api/groups')
+  ok(r.status === 200 && r.body.ok && Array.isArray(r.body.groups) && r.body.groups.length === 0, '旧 KV 无 groups 键时默认返回空数组')
+  ok(r.body.strategies.every(s => s.v !== 'fallback') && r.body.strategies.length === 2, '节点组策略只暴露 consistent-hashing 与 round-robin，不含 fallback')
+
+  // 校验拒绝：fallback 类型、非法策略、空成员、不存在成员、非法 URL/interval、保留名/逗号名/重名
+  r = await call70('/api/groups', { act: 'save', name: '主备组', type: 'fallback', members: ['own:dmit', 'own:yun66'] })
+  ok(r.status === 400 && /不支持/.test(r.body.msg), '显式传 type=fallback 被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '非法策略组', strategy: 'fallback', members: ['own:dmit'] })
+  ok(r.status === 400 && /consistent-hashing/.test(r.body.msg), 'strategy=fallback 被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '空组', members: [] })
+  ok(r.status === 400 && /至少选择/.test(r.body.msg), '空成员被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '幽灵成员', members: ['own:notexist'] })
+  ok(r.status === 400 && /不是已存在的自有节点/.test(r.body.msg), '不存在的自有节点成员被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '坏URL', members: ['own:dmit'], url: 'ftp://bad.example' })
+  ok(r.status === 400 && /http/.test(r.body.msg), '非法健康检查 URL 被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '坏间隔', members: ['own:dmit'], interval: 5 })
+  ok(r.status === 400 && /10-86400/.test(r.body.msg), '过小的健康检查间隔被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '带,逗号', members: ['own:dmit'] })
+  ok(r.status === 400 && /逗号/.test(r.body.msg), '含英文逗号的组名被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: '🚀 节点选择', members: ['own:dmit'] })
+  ok(r.status === 400 && /保留/.test(r.body.msg), '与内置保留组重名被拒绝')
+  r = await call70('/api/groups', { act: 'save', name: 'US-DMIT', members: ['own:dmit'] })
+  ok(r.status === 400 && /重名/.test(r.body.msg), '与自有节点重名被拒绝')
+
+  // 新建：默认值生效（consistent-hashing / 204 / 180 / enabled:true），去重成员
+  r = await call70('/api/groups', { act: 'save', id: 'us_lb', name: '⚖️ 美西均衡', members: ['own:dmit', 'own:yun66', 'own:dmit'] })
+  ok(r.status === 200 && r.body.ok && r.body.groups.length === 1, '新建负载均衡节点组成功')
+  const g0 = r.body.groups[0]
+  ok(g0.id === 'us_lb' && g0.strategy === 'consistent-hashing' && g0.url === 'http://www.gstatic.com/generate_204' && g0.interval === 180 && g0.enabled === true, '默认 strategy / url / interval / enabled 正确')
+  ok(JSON.stringify(g0.members) === '["own:dmit","own:yun66"]', '成员规范化为 own:<id> 并去重')
+
+  // 重名拒绝
+  r = await call70('/api/groups', { act: 'save', name: '⚖️ 美西均衡', members: ['own:dmit'] })
+  ok(r.status === 400 && /同名/.test(r.body.msg), '节点组重名被拒绝')
+
+  // /api/policies 返回 grp:<id> 可选目标
+  const polGet = await call70('/api/policies')
+  ok(polGet.body.targets.some(t => t.v === 'grp:us_lb' && /美西均衡/.test(t.label)), '/api/policies 目标列表包含启用的节点组 grp:<id>')
+
+  // 删除被节点组引用的自有节点会被挡住
+  const delNode = await call70('/api/own', { own: { dmit: dualOwn.dmit } })
+  ok(delNode.status === 400 && /节点组/.test(delNode.body.msg) && /yun66/.test(delNode.body.msg), '删除仍被节点组引用的自有节点会被拦截')
+
+  // 编辑切换为 round-robin 与自定义 url / interval
+  r = await call70('/api/groups', { act: 'save', id: 'us_lb', name: '⚖️ 美西轮询', members: ['own:dmit', 'own:yun66'], strategy: 'round-robin', url: 'https://cp.cloudflare.com/generate_204', interval: 240 })
+  ok(r.status === 200 && r.body.groups.length === 1 && r.body.groups[0].strategy === 'round-robin' && r.body.groups[0].interval === 240 && r.body.groups[0].url === 'https://cp.cloudflare.com/generate_204', '编辑节点组不新增条目且更新策略与测速参数')
+
+  // 备份包含 groups，恢复还原 groups，老备份不含 groups 也能安全恢复
+  const bk = (await call70('/api/backup')).body.backup
+  ok(Array.isArray(bk.data.groups) && bk.data.groups.length === 1 && bk.data.groups[0].id === 'us_lb', '导出备份包含 groups')
+  await call70('/api/groups', { act: 'del', id: 'us_lb' })
+  ok((await call70('/api/groups')).body.groups.length === 0, '删除节点组成功')
+  const rr = await call70('/api/restore', { backup: bk })
+  ok(rr.status === 200 && (await call70('/api/groups')).body.groups.length === 1, '恢复备份可还原 groups')
+  const oldBk = JSON.parse(JSON.stringify(bk))
+  delete oldBk.data.groups
+  const rrOld = await call70('/api/restore', { backup: oldBk })
+  ok(rrOld.status === 200 && (await call70('/api/groups')).body.groups.length === 0, '不含 groups 的旧备份恢复兼容')
+
+  // 停用与重新启用
+  await call70('/api/groups', { act: 'save', id: 'us_lb', name: '⚖️ 美西均衡', members: ['own:dmit', 'own:yun66'] })
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.body.groups[0].enabled === false, '节点组可停用')
+  const polOff = await call70('/api/policies')
+  ok(!polOff.body.targets.some(t => t.v === 'grp:us_lb'), '停用的节点组不出现在策略可选目标里')
+  r = await call70('/api/groups', { act: 'toggle', id: 'us_lb' })
+  ok(r.body.groups[0].enabled === true, '节点组可重新启用')
+  restore()
+}
+
+sec('89. 负载均衡节点组：Clash / sing-box / Shadowrocket 输出与 Profile 裁剪')
+{
+  const dualOwn = {
+    dmit: { name: 'US-DMIT', type: 'anytls', s: 'dmit.example.com', p: 8443, u: 'pass-dmit', sni: 'dmit.example.com' },
+    yun66: { name: 'US-66Yun', type: 'anytls', s: '66yun.example.com', p: 8443, u: 'pass-66yun', sni: '66yun.example.com' },
+    xonly: { name: 'US-XHTTP', type: 'vless', s: 'xh.example.com', p: 443, u: UUID0, sni: 'www.bing.com', pk: PKX, sid: 'ab12', net: 'xhttp', flow: '' }
+  }
+  const groups = [
+    { id: 'us_ch', name: '⚖️ 美西哈希', members: ['own:dmit', 'own:yun66'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true },
+    { id: 'us_rr', name: '⚖️ 美西轮询', members: ['own:dmit', 'own:yun66'], strategy: 'round-robin', url: 'https://cp.cloudflare.com/generate_204', interval: 240, enabled: true },
+    { id: 'off_g', name: '已停用组', members: ['own:dmit'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: false },
+    { id: 'xh_g', name: '仅XHTTP组', members: ['own:xonly'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true }
+  ]
+  const pols = [
+    { id: 'openai', name: '🤖 OpenAI', target: 'grp:us_ch', strict: true, rejectMissing: true, enabled: true, presets: ['openai'], domains: [], keywords: [], processes: [] },
+    { id: 'dev', name: '⚙️ 开发者', target: 'grp:us_rr', strict: false, enabled: true, presets: ['dev'], domains: [], keywords: [], processes: [] },
+    { id: 'strict_fb', name: '🔒 严格默认回落', target: 'grp:us_ch', strict: true, rejectMissing: false, enabled: true, presets: [], domains: ['strict-fb.example.com'], keywords: [], processes: [] }
+  ]
+
+  // 1) 全量节点：Clash YAML 输出 load-balance（consistent-hashing & round-robin）
+  const cy = T.genClash(false, up, pols, LIB, dualOwn, SET, [], up, groups)
+  const cd = yaml.load(cy)
+  const gCh = cd['proxy-groups'].find(g => g.name === '⚖️ 美西哈希')
+  const gRr = cd['proxy-groups'].find(g => g.name === '⚖️ 美西轮询')
+  const sel = cd['proxy-groups'].find(g => g.name === '🚀 节点选择')
+  const oai = cd['proxy-groups'].find(g => g.name === '🤖 OpenAI')
+  const dev = cd['proxy-groups'].find(g => g.name === '⚙️ 开发者')
+  ok(gCh && gCh.type === 'load-balance' && gCh.strategy === 'consistent-hashing' && gCh.interval === 180 && gCh.url === 'http://www.gstatic.com/generate_204' && JSON.stringify(gCh.proxies) === '["US-DMIT","US-66Yun"]', 'Clash 输出 consistent-hashing 负载均衡组')
+  ok(gRr && gRr.type === 'load-balance' && gRr.strategy === 'round-robin' && gRr.interval === 240 && gRr.url === 'https://cp.cloudflare.com/generate_204', 'Clash 输出 round-robin 负载均衡组与自定义参数')
+  ok(!cd['proxy-groups'].some(g => g.name === '已停用组'), '停用的节点组不输出')
+  ok(!cd['proxy-groups'].some(g => g.type === 'fallback'), '不生成任何 fallback 类型组')
+  ok(sel && sel.proxies.includes('⚖️ 美西哈希') && sel.proxies.includes('⚖️ 美西轮询'), '负载均衡节点组加入「🚀 节点选择」')
+  ok(oai && JSON.stringify(oai.proxies) === '["⚖️ 美西哈希"]', '严格策略引用 grp:<id> 且只含该负载均衡组')
+  ok(dev && dev.proxies[0] === '⚖️ 美西轮询' && dev.proxies.includes('🚀 节点选择') && dev.proxies.includes('⚖️ 美西哈希'), '非严格策略以目标负载均衡组为默认项并包含其它候选')
+  ok(clashRefs(cd).length === 0, 'Clash 含负载均衡组时无悬空引用')
+
+  // 2) Profile 裁剪后只剩 1 个可见成员：正常输出且不破坏严格策略
+  const profOne = { id: 'p1', name: '单节点档案', own: ['dmit'], ups: 'all', regions: 'all', pols: 'all', policies: 'inherit' }
+  const fOne = T.applyProfile(profOne, dualOwn, up, pols)
+  const cdOne = yaml.load(T.genClash(false, fOne.up, fOne.policies, LIB, fOne.own, SET, [], up, groups))
+  const gOne = cdOne['proxy-groups'].find(g => g.name === '⚖️ 美西哈希')
+  const oaiOne = cdOne['proxy-groups'].find(g => g.name === '🤖 OpenAI')
+  ok(gOne && gOne.type === 'load-balance' && JSON.stringify(gOne.proxies) === '["US-DMIT"]', 'Profile 仅剩 1 个可见成员时正常输出单成员 load-balance 组')
+  ok(oaiOne && JSON.stringify(oaiOne.proxies) === '["⚖️ 美西哈希"]', '单可见成员时不破坏严格策略')
+  ok(!cdOne['proxy-groups'].some(g => g.name === '仅XHTTP组'), 'Profile 过滤后无成员的组自动省略，不生成空组')
+  ok(clashRefs(cdOne).length === 0, '单可见成员场景无悬空引用')
+  ok(T.strictLost(profOne, pols, groups).length === 0, '至少 1 个成员可见时 strictLost 不误报')
+
+  // 3) Profile 裁剪后 0 个可见成员：绝不生成空组，严格策略按 rejectMissing 拒绝或回落
+  const profNone = { id: 'p0', name: '无自建档案', own: [], ups: 'all', regions: 'all', pols: 'all', policies: 'inherit' }
+  const fNone = T.applyProfile(profNone, dualOwn, up, pols)
+  const cdNone = yaml.load(T.genClash(false, fNone.up, fNone.policies, LIB, fNone.own, SET, [], up, groups))
+  ok(!cdNone['proxy-groups'].some(g => g.name === '⚖️ 美西哈希' || g.name === '⚖️ 美西轮询'), '成员全部被 Profile 过滤时不生成空组')
+  const oaiNone = cdNone['proxy-groups'].find(g => g.name === '🤖 OpenAI')
+  const fbNone = cdNone['proxy-groups'].find(g => g.name === '🔒 严格默认回落')
+  ok(oaiNone && JSON.stringify(oaiNone.proxies) === '["REJECT"]', '0 成员 + 严格 rejectMissing 时拒绝连接')
+  ok(fbNone && JSON.stringify(fbNone.proxies) === '["🚀 节点选择"]', '0 成员 + 未开启 rejectMissing 时安全回落到节点选择')
+  ok(clashRefs(cdNone).length === 0, '0 成员裁剪后无悬空引用')
+  const lost0 = T.strictLost(profNone, pols, groups)
+  ok(lost0.includes('🤖 OpenAI') && lost0.includes('🔒 严格默认回落'), 'strictLost 点名节点组全部成员被排除的严格策略')
+
+  // 4) sing-box 兼容输出：load-balance 映射为 urltest，剔除不兼容协议（xhttp）后不生成空组
+  const sbText = T.genSB(up, pols, LIB, dualOwn, SET, [], up, groups)
+  const sb = JSON.parse(sbText)
+  const sbCh = sb.outbounds.find(o => o.tag === '⚖️ 美西哈希')
+  const sbRr = sb.outbounds.find(o => o.tag === '⚖️ 美西轮询')
+  const sbSel = sb.outbounds.find(o => o.tag === '🚀 节点选择')
+  const sbOai = sb.outbounds.find(o => o.tag === '🤖 OpenAI')
+  ok(sbCh && sbCh.type === 'urltest' && sbCh.interval === '3m' && JSON.stringify(sbCh.outbounds) === '["US-DMIT","US-66Yun"]', 'sing-box 将 load-balance 兼容映射为 urltest（180s → 3m）')
+  ok(sbRr && sbRr.type === 'urltest' && sbRr.interval === '4m' && sbRr.url === 'https://cp.cloudflare.com/generate_204', 'sing-box 保留自定义 url 与 interval')
+  ok(!sb.outbounds.some(o => o.tag === '仅XHTTP组'), 'sing-box 剔除不支持的 xhttp 后不生成空 urltest 组')
+  ok(sbSel && sbSel.outbounds.includes('⚖️ 美西哈希') && sbOai && JSON.stringify(sbOai.outbounds) === '["⚖️ 美西哈希"]', 'sing-box 节点选择与策略正确引用兼容组')
+  ok(sbOk('sing-box 负载均衡组兼容输出', sbText).length === 0, 'sing-box 输出通过完整 schema 校验')
+
+  // sing-box 0 可见成员 + rejectMissing
+  const sbNoneText = T.genSB(fNone.up, fNone.policies, LIB, fNone.own, SET, [], up, groups)
+  const sbNone = JSON.parse(sbNoneText)
+  ok(!sbNone.outbounds.some(o => o.tag === '⚖️ 美西哈希'), 'sing-box 0 成员不生成空组')
+  ok(JSON.stringify(sbNone.outbounds.find(o => o.tag === '🤖 OpenAI').outbounds) === '["block-out"]', 'sing-box 0 成员 + rejectMissing 映射为 block-out')
+  ok(sbOk('sing-box 0 成员裁剪', sbNoneText).length === 0, 'sing-box 0 成员裁剪通过校验')
+
+  // 5) Shadowrocket 兼容输出与 renderSub 完整链路
+  const sr = T.genSR(false, up, pols, LIB, dualOwn, SET, [], up, groups)
+  ok(sr.includes('⚖️ 美西哈希 = url-test, US-DMIT, US-66Yun, url=http://www.gstatic.com/generate_204, interval=180'), 'Shadowrocket 输出兼容 url-test 组')
+  ok(sr.includes('🤖 OpenAI = select, ⚖️ 美西哈希'), 'Shadowrocket 策略引用节点组')
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes'])
+  KV.nodes = JSON.stringify(dualOwn)
+  KV.groups = JSON.stringify(groups)
+  KV.policies = JSON.stringify(pols)
+  const rendered = await T.renderSub(profOne, 'clash', { upstream: false }, null)
+  const rd = yaml.load(rendered.body)
+  ok(rd['proxy-groups'].some(g => g.name === '⚖️ 美西哈希' && g.type === 'load-balance' && JSON.stringify(g.proxies) === '["US-DMIT"]'), 'renderSub 端到端加载 KV groups 并按 Profile 过滤')
+  restore()
+}
+
+sec('90. AnyTLS 客户端连接池回收参数')
+{
+  const ownDefault = {
+    a1: { name: 'AnyTLS-Default', type: 'anytls', s: 'a1.example.com', p: 8443, u: 'p1', sni: 'a1.example.com' },
+    a2: { name: 'AnyTLS-Custom', type: 'anytls', s: 'a2.example.com', p: 8443, u: 'p2', sni: 'a2.example.com',
+      'idle-session-check-interval': 60, 'idle-session-timeout': 45, 'min-idle-session': 2 },
+    a3: { name: 'AnyTLS-CamelZero', type: 'anytls', s: 'a3.example.com', p: 8443, u: 'p3', sni: 'a3.example.com',
+      idleSessionCheckInterval: 15, idleSessionTimeout: 20, minIdleSession: 0 }
+  }
+  const upAny = namedOf(feedOf([
+    'anytls://uppass@up1.example.com:443?sni=up1.example.com#UpAnyDef',
+  ]))
+  const upAnyCustom = [{
+    up: 'u', upName: 'U', region: 'us', raw: 'UpAnyCus', name: '🇺🇸 美国 02 · U',
+    kv: T.parseProxyLine('  - { name: UpAnyCus, type: anytls, server: up2.example.com, port: 443, password: p, sni: up2.example.com, idle-session-check-interval: 90, idle-session-timeout: 120, min-idle-session: 1 }')
+  }]
+  const d = yaml.load(T.genClash(false, [...upAny, ...upAnyCustom], [], LIB, ownDefault, SET))
+  const p1 = d.proxies.find(p => p.name === 'AnyTLS-Default')
+  const p2 = d.proxies.find(p => p.name === 'AnyTLS-Custom')
+  const p3 = d.proxies.find(p => p.name === 'AnyTLS-CamelZero')
+  const u1 = d.proxies.find(p => p.name === upAny[0].name)
+  const u2 = d.proxies.find(p => p.name === '🇺🇸 美国 02 · U')
+  ok(p1['idle-session-check-interval'] === 30 && p1['idle-session-timeout'] === 30 && p1['min-idle-session'] === 0, '自有 AnyTLS 默认输出 30 / 30 / 0')
+  ok(p2['idle-session-check-interval'] === 60 && p2['idle-session-timeout'] === 45 && p2['min-idle-session'] === 2, '自有 AnyTLS 显式配置 kebab-case 参数时尊重节点值')
+  ok(p3['idle-session-check-interval'] === 15 && p3['idle-session-timeout'] === 20 && p3['min-idle-session'] === 0, '自有 AnyTLS 显式配置 camelCase 与 0 值时尊重节点值')
+  ok(u1 && u1['idle-session-check-interval'] === 30 && u1['idle-session-timeout'] === 30 && u1['min-idle-session'] === 0, '上游 AnyTLS 缺失参数时补默认 30 / 30 / 0')
+  ok(u2 && u2['idle-session-check-interval'] === 90 && u2['idle-session-timeout'] === 120 && u2['min-idle-session'] === 1, '上游 AnyTLS 已有参数时原样保留')
+
+  // /api/own 持久化与校验 AnyTLS 连接池参数
+  const restore = keep70(['nodes', 'policies', 'profiles', 'groups'])
+  KV.policies = JSON.stringify([{ id: 'safe', name: 'Safe', target: 'own:a2', presets: [], domains: ['safe.example.com'] }])
+  delete KV.profiles; delete KV.groups
+  let r = await call70('/api/own', { own: { a2: ownDefault.a2 } })
+  ok(r.status === 200 && r.body.own.a2['idle-session-check-interval'] === 60 && r.body.own.a2['min-idle-session'] === 2, '/api/own 保存并保留 AnyTLS 显式连接池参数')
+  r = await call70('/api/own', { own: { a2: { ...ownDefault.a1, 'idle-session-timeout': -5 } } })
+  ok(r.status === 400 && /idle-session-timeout/.test(r.body.msg), '/api/own 拒绝负数连接池参数')
+  restore()
+}
+
+sec('91. DNS 默认国内 DoH 更新与自动选择健康检查降噪')
+{
+  ok(JSON.stringify(T.DEFAULT_DNS.domestic) === '["https://223.5.5.5/dns-query","https://1.12.12.12/dns-query"]', '默认国内 DoH 更新为 223.5.5.5 与 1.12.12.12，不再使用 doh.pub')
+  ok(!T.DEFAULT_DNS.domestic.some(x => /doh\.pub/.test(x)), 'DEFAULT_DNS.domestic 不含 doh.pub')
+  const dDef = yaml.load(T.genClash(false, up, P, LIB, OWN, { domain: 'example.com' }))
+  ok(JSON.stringify(dDef.dns['direct-nameserver']) === '["https://223.5.5.5/dns-query","https://1.12.12.12/dns-query"]', 'Clash 默认 direct-nameserver 使用新国内 DoH')
+  ok(JSON.stringify(dDef.dns['proxy-server-nameserver']) === '["https://223.5.5.5/dns-query","https://1.12.12.12/dns-query"]', 'Clash 默认 proxy-server-nameserver 使用新国内 DoH')
+
+  // 已有 KV settings 不被强制覆写
+  const restore = keep70(['settings'])
+  KV.settings = JSON.stringify({ domain: 'old.example.com', directDomains: [], directIPs: [], dns: { domestic: ['https://doh.pub/dns-query'] } })
+  const loaded = await T.loadSettings()
+  ok(JSON.stringify(loaded.dns.domestic) === '["https://doh.pub/dns-query"]', '已有 KV settings 中的 domestic DoH 不被强制覆写')
+  ok(loaded.autoSelect === true && loaded.autoSelectInterval === 1800, '旧 KV 缺 autoSelect 字段时按新默认值补齐（开启、1800s）')
+
+  // 默认自动选择降噪：interval=1800 且 lazy=true
+  const autoDef = dDef['proxy-groups'].find(g => g.name === '♻️ 自动选择')
+  ok(autoDef && autoDef.interval === 1800 && autoDef.lazy === true, '默认「♻️ 自动选择」全量测速间隔调大为 1800s 并启用 lazy')
+
+  // 支持关闭自动选择或自定义间隔
+  const dOff = yaml.load(T.genClash(false, up, P, LIB, OWN, { ...SET, autoSelect: false }))
+  ok(!dOff['proxy-groups'].some(g => g.name === '♻️ 自动选择'), 'autoSelect=false 时不生成「♻️ 自动选择」')
+  ok(clashRefs(dOff).length === 0, '关闭「♻️ 自动选择」后无悬空引用')
+  const dCus = yaml.load(T.genClash(false, up, P, LIB, OWN, { ...SET, autoSelect: true, autoSelectInterval: 3600 }))
+  ok(dCus['proxy-groups'].find(g => g.name === '♻️ 自动选择').interval === 3600, '支持自定义自动选择测速间隔')
+  const srOff = T.genSR(false, up, P, LIB, OWN, { ...SET, autoSelect: false })
+  ok(!srOff.includes('♻️ 自动选择 ='), 'Shadowrocket 同样尊重 autoSelect=false')
+  const srDef = T.genSR(false, up, P, LIB, OWN, SET)
+  ok(srDef.includes('♻️ 自动选择 = url-test,') && srDef.includes('interval=1800'), 'Shadowrocket 默认自动选择间隔同步为 1800s')
+
+  // /api/settings 保存与校验 autoSelect / autoSelectInterval
+  let r = await call70('/api/settings', { domain: 'old.example.com', autoSelect: false, autoSelectInterval: 3600 })
+  ok(r.status === 200 && r.body.settings.autoSelect === false && r.body.settings.autoSelectInterval === 3600, '/api/settings 可保存 autoSelect 与 autoSelectInterval')
+  r = await call70('/api/settings', { domain: 'old.example.com', autoSelectInterval: 10 })
+  ok(r.status === 400 && /60-86400/.test(r.body.msg), '/api/settings 拒绝过小的自动选择测速间隔')
+  // 管理端 UI 静态检查：节点组界面存在且无 fallback
+  const ui = T.adminHTML(true, true)
+  ok(/function grpCardInner/.test(ui) && /window\.editGroup/.test(ui), '管理端包含负载均衡节点组卡片与编辑弹窗')
+  ok(!/value=['"]fallback['"]|v:\s*['"]fallback['"]/.test(ui), '管理端 UI 不提供 fallback 节点组选项')
   restore()
 }
 

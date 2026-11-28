@@ -56,6 +56,7 @@ try {
     '顶栏统计': /2 个订阅源/.test(document.querySelector('.lede').textContent),
     '两个订阅源': document.querySelectorAll('.uplist.src .up').length === 2,
     '三个自有节点': document.querySelectorAll('.uplist.own .up').length === 3,
+    '负载均衡节点组一条': document.querySelectorAll('.uplist.grp .up').length === 1,
     '链式代理一条': document.querySelectorAll('.uplist.chain .up').length === 1,
     '节点列表': document.querySelectorAll('#nodecard .nd').length === 47,
     '用量显示': /GB/.test(document.querySelector('.uplist.src').textContent)
@@ -113,6 +114,19 @@ try {
     return { '选 WebSocket 后显示路径而不是 Reality 公钥': swapped, '按 ws 保存': n.net === 'ws' && n.path === '/ws' && !n.pk, '列表里显示为 VLESS WS': label }`)
   await step('自有节点表单校验', `editOwn(null); await __until(__top); const m = __top(); m.querySelector('#on').value = 'x'; m.querySelector('#os').value = 'a.example'; m.querySelector('#op').value = '99999'
     await __ok(); const e = (m.querySelector('.ferr') || {}).textContent || ''; await __close(); return /1-65535/.test(e)`)
+  await step('负载均衡节点组：新建、停用、编辑并删除', `editGroup(null); await __until(__top); const m = __top()
+    m.querySelector('#gn').value = '⚖️ E2E轮询'; await __ok()
+    const missErr = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#gm .chip[data-v="own:usV2"]').click()
+    m.querySelector('#gm .chip[data-v="own:usGoogle"]').click()
+    m.querySelector('#gs .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="round-robin"]').click(); await __w(50)
+    m.querySelector('#gi').value = '240'
+    await __ok(); await __until(() => document.querySelectorAll('.uplist.grp .up').length === 2)
+    const g = GRP.groups.find(x => x.name === '⚖️ E2E轮询')
+    const sw = document.querySelector('.uplist.grp .up[data-id="' + g.id + '"] .sw')
+    sw.click(); await __until(() => sw.closest('.up').classList.contains('off'))
+    delGroup(g.id); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.grp .up').length === 1)
+    return { '缺成员就地报错': /至少选择/.test(missErr), '保存为轮询且 240s': g && g.strategy === 'round-robin' && g.interval === 240, '停用即时生效': true, '删除后恢复': document.querySelectorAll('.uplist.grp .up').length === 1 }`)
   await step('链式代理编辑弹窗', `editChain('c1'); await __until(__top); const t = __top().textContent; await __close(); return /中转/.test(t) && /落地/.test(t)`)
   await step('主题切换', `const t = () => document.documentElement.dataset.theme
     cycleTheme(); const l = t() + '/' + localStorage.getItem('theme'); cycleTheme(); const d = t() + '/' + localStorage.getItem('theme'); cycleTheme()
@@ -179,7 +193,7 @@ try {
 
   sec('分流策略')
   await page('pol')
-  await step('策略列表', `return { '12 条': document.querySelectorAll('#pollist .pol').length === 12, '没有失效误报': !document.querySelector('#body .alert'), '地区目标有名字': /日本/.test(document.querySelector('#pollist .pol .tgts').textContent) }`)
+  await step('策略列表', `return { '12 条': document.querySelectorAll('#pollist .pol').length === 12, '没有失效误报': !document.querySelector('#body .alert'), '地区目标有名字': /日本/.test(document.querySelector('#pollist .pol .tgts').textContent), '分流目标包含负载均衡节点组': (POL.targets || []).some(t => t.v === 'grp:us_lb' && /美西均衡/.test(t.label)) }`)
   await step('新建策略：缺规则就地报错，补上后保存', `editPol(null); await __until(__top); const m = __top(); m.querySelector('#pn').value = '🧪 E2E'; await __ok()
     const e = (m.querySelector('.ferr') || {}).textContent || ''
     m.querySelector('#pd').value = 'e2e.example\\n198.51.100.300'; await __ok()
@@ -224,9 +238,12 @@ try {
 
   sec('设置')
   await page('set')
-  await step('站点设置：非法 IP 就地报错', `editSettings(); await __until(__top); const m = __top(); m.querySelector('#stip').value = '1.2.3'; await __ok()
-    const e = (m.querySelector('.ferr') || {}).textContent || ''; m.querySelector('#stip').value = '203.0.113.10'; await __ok()
-    return { '报错': /IPv4/.test(e), '改对后保存': !document.body.contains(m) }`)
+  await step('站点设置：非法 IP 就地报错，且支持自动选择开关与间隔', `editSettings(); await __until(__top); const m = __top(); m.querySelector('#stip').value = '1.2.3'; await __ok()
+    const e = (m.querySelector('.ferr') || {}).textContent || ''; m.querySelector('#stip').value = '203.0.113.10'
+    m.querySelector('#stas').click(); m.querySelector('#staiv').value = '3600'; await __ok()
+    const offShown = /关闭/.test(document.getElementById('body').textContent)
+    editSettings(); await __until(__top); const m2 = __top(); m2.querySelector('#stas').click(); m2.querySelector('#staiv').value = '1800'; await __ok()
+    return { '报错': /IPv4/.test(e), '改对后保存': !document.body.contains(m), '自动选择可关闭并恢复': offShown && /1800 秒/.test(document.getElementById('body').textContent) }`)
   await step('DNS：新增一条域名指派并保存', `editDns(); await __until(__top); const m = __top(); addDnsPol(); m.querySelector('#dpol [data-pi]:last-child .pdm').value = '+.e2e.example'
     await __ok(); return !document.body.contains(m) && /e2e\\.example/.test(document.getElementById('body').textContent)`)
   await step('备份导出与恢复', `const bk = (await (await fetch('/api/backup')).json()).backup

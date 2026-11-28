@@ -23,7 +23,7 @@ const DEFAULT_DNS = {
   fakeIp: true,
   ipv6: true,
   remote: ['https://dns.cloudflare.com/dns-query', 'https://dns.google/dns-query'],
-  domestic: ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query'],
+  domestic: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'],
   bootstrap: ['223.5.5.5', '119.29.29.29'],
   // 本站域名默认走境外组：它多半托管在 Cloudflare、服务器也常在境外，
   // 交给国内 DNS 可能拿到被污染的地址，再叠加「本站域名直连」就会直连到错误的 IP
@@ -36,6 +36,9 @@ const DEFAULT_DNS = {
   policies: [{ domain: '+.cn', group: 'domestic' }],
   extraFilter: []    // 追加的 fake-ip-filter，某些应用需要拿到真实 IP
 }
+// 「♻️ 自动选择」会对全部节点发起周期测速。默认 1800 秒（30 分钟）并开启 lazy，
+// 大幅降低全量并发测速脉冲；也允许在设置里直接关闭。
+const DEFAULT_AUTO_SELECT_INTERVAL = 1800
 const DEFAULT_SETTINGS = {
   domain: '',        // 本站域名，用于 DNS 策略与直连规则
   directDomains: [], // 额外直连域名
@@ -45,11 +48,16 @@ const DEFAULT_SETTINGS = {
   // 实际用途：某个子域名在直连路径上被 TLS 劫持（拿到伪造证书、跳转到搜索引擎），
   // 而同域名下别的服务又必须直连，只能单独把它送去代理。
   proxyDomains: [],
+  autoSelect: true,
+  autoSelectInterval: DEFAULT_AUTO_SELECT_INTERVAL,
   dns: DEFAULT_DNS
 }
 async function loadSettings() {
   const v = await kvGet('settings', null)
   const s = { ...DEFAULT_SETTINGS, ...(v && typeof v === 'object' ? v : {}) }
+  s.autoSelect = s.autoSelect !== false
+  const aiv = parseInt(s.autoSelectInterval, 10)
+  s.autoSelectInterval = Number.isFinite(aiv) && aiv >= 60 && aiv <= 86400 ? aiv : DEFAULT_AUTO_SELECT_INTERVAL
   // dns 是后加的，老配置里没有；缺字段也要能按默认补齐，不能整块塌掉
   s.dns = { ...DEFAULT_DNS, ...(s.dns && typeof s.dns === 'object' ? s.dns : {}) }
   for (const g of DNS_GROUPS) if (!Array.isArray(s.dns[g.k]) || !s.dns[g.k].length) s.dns[g.k] = DEFAULT_DNS[g.k]
@@ -674,6 +682,56 @@ function contentDisposition(name, ext) {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(star)}`
 }
 
+// ---------- 负载均衡节点组 ----------
+// 把同区的多个自有节点合成为一个 load-balance 代理组（如双美西入口 dmit + 66yun）。
+// 默认使用 consistent-hashing（同目标网站固定出口不跳 IP），可选 round-robin。
+// 明确只做同区负载均衡，不做 fallback / 跨区主备。
+const DEFAULT_GROUP_URL = 'http://www.gstatic.com/generate_204'
+const DEFAULT_GROUP_INTERVAL = 180
+const GROUP_STRATEGIES = ['consistent-hashing', 'round-robin']
+const GROUP_RESERVED = new Set(['DIRECT', 'REJECT', '🚀 节点选择', '♻️ 自动选择'])
+
+async function loadGroups() {
+  const g = await kvGet('groups', null)
+  return Array.isArray(g) ? g : []
+}
+
+function groupMemberKey(m) {
+  const s = String(m || '').trim()
+  if (s.startsWith('own:')) return s.slice(4)
+  return s && !s.includes(':') ? s : ''
+}
+
+// 按 Profile 可见自有节点裁剪成员：
+// 成员为空时不生成空组（避免 Mihomo / sing-box 报错）；只剩 1 个可见成员时正常输出，
+// 保持严格策略指向组名且不回落到其它出口。
+function resolveGroups(groups, own, reserved) {
+  const out = []
+  const used = new Set(GROUP_RESERVED)
+  if (reserved) for (const r of reserved) used.add(r)
+  for (const g of (groups || [])) {
+    if (!g || g.enabled === false) continue
+    const id = String(g.id || '').trim()
+    const name = ruleName(g.name || '')
+    if (!id || !name || used.has(name)) continue
+    const members = []
+    for (const m of (Array.isArray(g.members) ? g.members : [])) {
+      const k = groupMemberKey(m)
+      const node = k ? (own || {})[k] : null
+      if (node && node.name && !members.includes(node.name)) members.push(node.name)
+    }
+    if (!members.length) continue
+    const strategy = g.strategy === 'round-robin' ? 'round-robin' : 'consistent-hashing'
+    const rawUrl = String(g.url || '').trim()
+    const url = /^https?:\/\/[^\s"'<>]+$/.test(rawUrl) ? rawUrl : DEFAULT_GROUP_URL
+    const iv = parseInt(g.interval, 10)
+    const interval = Number.isFinite(iv) && iv >= 10 && iv <= 86400 ? iv : DEFAULT_GROUP_INTERVAL
+    used.add(name)
+    out.push({ id, name, strategy, url, interval, members })
+  }
+  return out
+}
+
 // ---------- 链式代理 ----------
 // 一条链 = 先连中转，再从中转连落地，出口 IP 是落地的。
 // 典型用法：自建节点做中转（入口线路好、稳），机场家宽节点做落地（住宅 IP，
@@ -690,7 +748,7 @@ async function loadChains() {
 // 「这份订阅里能直接选哪些节点」，而链式是用户在别处显式定义的独立节点，
 // 引用某个落地只为拿它的连接配置。两者混在一起的后果是：在链式里选了一个
 // 恰好被该档案排除的节点，链就静默不生成 —— 界面上看着好好的，订阅里没有。
-function resolveChains(chains, pool, own, liveKeys) {
+function resolveChains(chains, pool, own, liveKeys, groups) {
   const out = []
   const byKey = {}
   for (const n of pool) byKey[n.key] = n
@@ -698,7 +756,7 @@ function resolveChains(chains, pool, own, liveKeys) {
     if (c.enabled === false) continue
     const land = byKey[c.out]
     if (!land) continue                       // 落地节点没了（机场改名/下线），整条链跳过
-    const via = resolveTarget(c.via, liveKeys, own, null)
+    const via = resolveTarget(c.via, liveKeys, own, null, false, groups)
     if (!via || via === c.name) continue      // 中转解析不出来，或指向自己
     out.push({ id: c.id, name: c.name, via, land })
   }
@@ -727,15 +785,29 @@ function applyProfile(prof, own, up, globalPolicies) {
   return { own: fOwn, up: fUp, policies: fPol }
 }
 
-// 严格策略指向的自有节点被订阅排除时，在管理端点名提示。策略可选择目标缺失时拒绝；
-// 旧策略默认继续回落，以免改变现有订阅的行为。
-function strictLost(prof, globals) {
+// 严格策略指向的自有节点（或负载均衡节点组的全部成员）被订阅排除时，在管理端点名提示。
+// 策略可选择目标缺失时拒绝；旧策略默认继续回落，以免改变现有订阅的行为。
+function strictLost(prof, globals, groups) {
   const pols = Array.isArray(prof.policies) ? prof.policies
     : (globals || []).filter(p => prof.pols === 'all' || (Array.isArray(prof.pols) && prof.pols.includes(p.id)))
   const hasOwn = k => prof.own === 'all' || (Array.isArray(prof.own) && prof.own.includes(k))
+  const grpMap = new Map((groups || []).filter(g => g && g.enabled !== false).map(g => [g.id, g]))
+  const grpLost = id => {
+    const g = grpMap.get(id)
+    if (!g) return true
+    return !(Array.isArray(g.members) ? g.members : []).some(m => {
+      const k = groupMemberKey(m)
+      return k && hasOwn(k)
+    })
+  }
   return pols.filter(p => p.enabled !== false && p.strict).filter(p => {
     const t = targetList(p)
-    return t.length && t.every(x => String(x).startsWith('own:') && !hasOwn(String(x).slice(4)))
+    return t.length && t.every(x => {
+      const s = String(x)
+      if (s.startsWith('own:')) return !hasOwn(s.slice(4))
+      if (s.startsWith('grp:')) return grpLost(s.slice(4))
+      return false
+    })
   }).map(p => p.name)
 }
 
@@ -765,7 +837,7 @@ async function kvPut(key, val) {
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 // 备份覆盖的全部配置项。缓存、快照、拉取记录、登录凭据都不在内（快照另外单独带）。
-const BACKUP_KEYS = ['settings', 'nodes', 'upstreams', 'overrides', 'profiles', 'policies', 'lib', 'chains']
+const BACKUP_KEYS = ['settings', 'nodes', 'upstreams', 'overrides', 'profiles', 'policies', 'lib', 'chains', 'groups']
 
 // ---------- 认证 ----------
 
@@ -1973,7 +2045,7 @@ async function renderSub(prof, fmt, opts, event) {
   // upstream=false：应急开关，只下发自有节点
   const d = opts.upstream === false ? { all: [], meta: {} } : await swrNodes(event)
   const up = (d.all || []).filter(n => !n.off)
-  const [rawOwn, rawPol, lib, set, chains, ups] = await Promise.all([loadOwn(), loadPolicies(), loadLib(), loadSettings(), loadChains(), kvGet('upstreams', [])])
+  const [rawOwn, rawPol, lib, set, chains, groups, ups] = await Promise.all([loadOwn(), loadPolicies(), loadLib(), loadSettings(), loadChains(), loadGroups(), kvGet('upstreams', [])])
   const f = applyProfile(prof, rawOwn, up, rawPol.filter(p => p.enabled !== false))
   // URL 上的 mode 优先，其次用档案自己的设定
   const black = (opts.mode || prof.mode || 'whitelist') === 'blacklist'
@@ -1981,9 +2053,9 @@ async function renderSub(prof, fmt, opts, event) {
   // 链式节点是 Clash / sing-box 专有能力，分享链接格式里没有对应表达，
   // 只能整条略过 —— 硬塞一个落地节点进去会变成不带中转的直连，出口 IP 全变。
   if (fmt === 'share') return { ...out, body: genShare(f.up, f.own, set), type: 'text/plain; charset=utf-8' }
-  if (fmt === 'singbox') return { ...out, body: genSB(f.up, f.policies, lib, f.own, set, chains, up), type: 'application/json; charset=utf-8', ext: 'json' }
-  if (fmt === 'shadowrocket') return { ...out, body: genSR(black, f.up, f.policies, lib, f.own, set, chains, up), type: 'text/plain; charset=utf-8', ext: 'conf' }
-  return { ...out, fmt: 'clash', body: genClash(black, f.up, f.policies, lib, f.own, set, chains, up), type: 'text/yaml; charset=utf-8', ext: 'yaml' }
+  if (fmt === 'singbox') return { ...out, body: genSB(f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'application/json; charset=utf-8', ext: 'json' }
+  if (fmt === 'shadowrocket') return { ...out, body: genSR(black, f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'text/plain; charset=utf-8', ext: 'conf' }
+  return { ...out, fmt: 'clash', body: genClash(black, f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'text/yaml; charset=utf-8', ext: 'yaml' }
 }
 
 // 谁在拉这份订阅。token 一旦外泄，这里会冒出不认识的 IP 或客户端 —— 管理端能看到。
@@ -2468,6 +2540,7 @@ async function apiRoute(req, url, event) {
       refs: libRefs(globals, profs),
       targets: [
         { v: 'all', label: '🚀 节点选择（全部）' },
+        ...(await loadGroups()).filter(g => g.enabled !== false).map(g => ({ v: 'grp:' + g.id, label: g.name + '（负载均衡）' })),
         ...Object.entries(await loadOwn()).map(([k, n]) => ({ v: 'own:' + k, label: n.name + '（自有）' })),
         // 链式排在地区组前面：会用到它的多半是 AI 这类专门指定出口的策略
         ...(await loadChains()).filter(c => c.enabled !== false).map(c => ({ v: 'chain:' + c.id, label: c.name + '（链式）' })),
@@ -2540,9 +2613,9 @@ async function apiRoute(req, url, event) {
       const h = await kvGet('hits:' + x.id, null)
       if (h && Array.isArray(h.list)) hits[x.id] = h.list
     }
-    const globals = await loadPolicies()
+    const [globals, groups] = await Promise.all([loadPolicies(), loadGroups()])
     const lost = {}
-    for (const x of profs) { const l = strictLost(x, globals); if (l.length) lost[x.id] = l }
+    for (const x of profs) { const l = strictLost(x, globals, groups); if (l.length) lost[x.id] = l }
     return json({
       ok: true,
       profiles: profs,
@@ -2561,10 +2634,97 @@ async function apiRoute(req, url, event) {
       }
     })
   }
+  // 负载均衡节点组：把同区的多个自有节点合成为 load-balance 组（仅支持 load-balance，不做 fallback）
+  if (p === '/api/groups' && req.method === 'POST') {
+    const body = await req.json().catch(() => ({}))
+    const [groups, own, chains] = await Promise.all([loadGroups(), loadOwn(), loadChains()])
+    if (body.act === 'save') {
+      if (body.type !== undefined && body.type !== '' && body.type !== 'load-balance')
+        return json({ ok: false, msg: '节点组仅支持负载均衡（load-balance），不支持 fallback 或其他类型' }, 400)
+      const name = String(body.name || '').trim().slice(0, 30)
+      if (!name) return json({ ok: false, msg: '给这个节点组起个名字' }, 400)
+      if (name.includes(',')) return json({ ok: false, msg: '节点组名称不能包含英文逗号，请换成中文逗号「，」或别的符号' }, 400)
+      if (GROUP_RESERVED.has(name)) return json({ ok: false, msg: `「${name}」是保留名称，请换一个` }, 400)
+      const i = groups.findIndex(g => g.id === body.id)
+      if (groups.some((g, j) => j !== i && g.name === name)) return json({ ok: false, msg: '已有同名的节点组' }, 400)
+      if (Object.values(own).some(n => n.name === name)) return json({ ok: false, msg: `节点组名称不能与自有节点「${name}」重名` }, 400)
+      if (chains.some(c => c.name === name)) return json({ ok: false, msg: `节点组名称不能与链式代理「${name}」重名` }, 400)
+      if (!Array.isArray(body.members) || !body.members.length)
+        return json({ ok: false, msg: '至少选择一个自有节点' }, 400)
+      const members = []
+      for (const m of body.members) {
+        const k = groupMemberKey(m)
+        if (!k || !Object.prototype.hasOwnProperty.call(own, k))
+          return json({ ok: false, msg: `成员「${String(m || '')}」不是已存在的自有节点` }, 400)
+        const ref = 'own:' + k
+        if (!members.includes(ref)) members.push(ref)
+      }
+      if (!members.length) return json({ ok: false, msg: '至少选择一个自有节点' }, 400)
+      const strategy = body.strategy === undefined || body.strategy === '' ? 'consistent-hashing' : String(body.strategy).trim()
+      if (!GROUP_STRATEGIES.includes(strategy))
+        return json({ ok: false, msg: '负载均衡策略仅支持 consistent-hashing 或 round-robin' }, 400)
+      const rawUrl = body.url === undefined || body.url === null ? '' : String(body.url).trim()
+      const url = rawUrl || DEFAULT_GROUP_URL
+      if (url.length > 200 || !/^https?:\/\/[^\s"'<>]+$/.test(url))
+        return json({ ok: false, msg: '健康检查 URL 需以 http:// 或 https:// 开头' }, 400)
+      let interval = DEFAULT_GROUP_INTERVAL
+      if (body.interval !== undefined && body.interval !== null && String(body.interval).trim() !== '') {
+        const s = String(body.interval).trim()
+        const iv = Number(s)
+        if (!/^\d+$/.test(s) || !Number.isInteger(iv) || iv < 10 || iv > 86400)
+          return json({ ok: false, msg: '健康检查间隔需为 10-86400 秒的整数' }, 400)
+        interval = iv
+      }
+      let id = i >= 0 ? groups[i].id : String(body.id || '').replace(/[^\w-]/g, '').slice(0, 24)
+      if (!id || BAD_KEYS.has(id) || (i < 0 && groups.some(g => g.id === id))) id = randHex(6)
+      const enabled = body.enabled !== undefined ? !!body.enabled : (i >= 0 ? groups[i].enabled !== false : true)
+      const rec = { id, name, members, strategy, url, interval, enabled }
+      if (i >= 0) groups[i] = rec; else groups.push(rec)
+    } else if (body.act === 'del') {
+      const i = groups.findIndex(g => g.id === body.id)
+      if (i >= 0) groups.splice(i, 1)
+    } else if (body.act === 'toggle') {
+      const g = groups.find(x => x.id === body.id)
+      if (g) g.enabled = g.enabled === false
+    } else return json({ ok: false, msg: '未知操作' }, 400)
+    await kvPut('groups', groups)
+    return json({ ok: true, groups })
+  }
+
+  if (p === '/api/groups') {
+    const [groups, own] = await Promise.all([loadGroups(), loadOwn()])
+    return json({
+      ok: true,
+      groups: groups.map(g => {
+        const ms = Array.isArray(g.members) ? g.members : []
+        const resolved = ms.map(m => {
+          const k = groupMemberKey(m)
+          const node = k ? own[k] : null
+          return { ref: k ? 'own:' + k : String(m), key: k, name: node ? node.name : '', gone: !node }
+        })
+        return {
+          ...g,
+          strategy: g.strategy === 'round-robin' ? 'round-robin' : 'consistent-hashing',
+          url: g.url || DEFAULT_GROUP_URL,
+          interval: g.interval || DEFAULT_GROUP_INTERVAL,
+          enabled: g.enabled !== false,
+          resolved,
+          missing: resolved.filter(x => x.gone).length
+        }
+      }),
+      members: Object.entries(own).map(([k, n]) => ({ v: 'own:' + k, label: n.name })),
+      strategies: [
+        { v: 'consistent-hashing', label: '一致性哈希（consistent-hashing · 同站不跳 IP，推荐）' },
+        { v: 'round-robin', label: '轮询（round-robin · 逐连接轮流分配）' }
+      ],
+      defaults: { strategy: 'consistent-hashing', url: DEFAULT_GROUP_URL, interval: DEFAULT_GROUP_INTERVAL }
+    })
+  }
+
   // 链式代理：先连中转、再从中转连落地，出口 IP 是落地的
   if (p === '/api/chains' && req.method === 'POST') {
     const body = await req.json().catch(() => ({}))
-    const chains = await loadChains()
+    const [chains, groups] = await Promise.all([loadChains(), loadGroups()])
     if (body.act === 'save') {
       const name = String(body.name || '').trim().slice(0, 30)
       const via = String(body.via || '').trim()
@@ -2574,6 +2734,7 @@ async function apiRoute(req, url, event) {
       const i = chains.findIndex(c => c.id === body.id)
       // 名字要唯一：它会直接变成客户端里的节点名，重名等于互相覆盖
       if (chains.some((c, j) => j !== i && c.name === name)) return json({ ok: false, msg: '已有同名的链' }, 400)
+      if (groups.some(g => g.name === name)) return json({ ok: false, msg: `链名称不能与节点组「${name}」重名` }, 400)
       const rec = { id: body.id || randHex(6), name, via, out, enabled: i >= 0 ? chains[i].enabled !== false : true }
       if (i >= 0) chains[i] = rec; else chains.push(rec)
     } else if (body.act === 'del') {
@@ -2588,9 +2749,10 @@ async function apiRoute(req, url, event) {
   }
 
   if (p === '/api/chains') {
-    const [chains, own, d] = await Promise.all([loadChains(), loadOwn(), swrNodes(event)])
+    const [chains, own, groups, d] = await Promise.all([loadChains(), loadOwn(), loadGroups(), swrNodes(event)])
     const up = (d.all || []).filter(n => !n.off)
     const liveKeys = REGIONS.filter(r => up.some(n => n.region === r.key)).map(r => r.key)
+    const grps = resolveGroups(groups, own)
     const byKey = {}
     for (const n of up) byKey[n.key] = n
     // 落地节点可能已经不在了（机场改名/下线），把状态一并回给前端，
@@ -2603,12 +2765,13 @@ async function apiRoute(req, url, event) {
           ...c,
           landName: land ? land.name : '',
           landGone: !land,
-          viaName: resolveTarget(c.via, liveKeys, own, null),
+          viaName: resolveTarget(c.via, liveKeys, own, null, false, grps),
           warn: land ? chainLandingWarn(land.kv) : ''
         }
       }),
       // 可选的中转与落地清单
       vias: [
+        ...grps.map(g => ({ v: 'grp:' + g.id, label: g.name + '（负载均衡）' })),
         ...Object.entries(own).map(([k, n]) => ({ v: 'own:' + k, label: n.name + '（自有）' })),
         ...REGIONS.filter(r => liveKeys.includes(r.key)).map(r => ({ v: 'region:' + r.key, label: `${r.flag} ${r.cn}（机场）` }))
       ],
@@ -2627,12 +2790,22 @@ async function apiRoute(req, url, event) {
       const host = x => String(x).trim().toLowerCase()
         .replace(/^https?:\/\//, '').replace(/[\/:?#].*$/, '').replace(/^\*?\./, '')
       const cur = await loadSettings()
+      let autoSelectInterval = cur.autoSelectInterval
+      if (b.autoSelectInterval !== undefined && b.autoSelectInterval !== null && String(b.autoSelectInterval).trim() !== '') {
+        const s = String(b.autoSelectInterval).trim()
+        const iv = Number(s)
+        if (!/^\d+$/.test(s) || !Number.isInteger(iv) || iv < 60 || iv > 86400)
+          return json({ ok: false, msg: '自动选择测速间隔需为 60-86400 秒的整数' }, 400)
+        autoSelectInterval = iv
+      }
       const clean = {
         domain: host(b.domain || ''),
         directDomains: (b.directDomains || []).map(host).filter(Boolean).slice(0, 200),
         directIPs: (b.directIPs || []).map(x => String(x).trim())
           .filter(x => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)).slice(0, 100),
         proxyDomains: (b.proxyDomains || []).map(host).filter(Boolean).slice(0, 200),
+        autoSelect: b.autoSelect !== undefined ? !!b.autoSelect : cur.autoSelect,
+        autoSelectInterval,
         dns: cur.dns
       }
       if (b.dns && typeof b.dns === 'object') {
@@ -2718,6 +2891,21 @@ async function apiRoute(req, url, event) {
         } else if (type === 'anytls') {
           // 只认真正的 true：表单里的 '0'、'false' 字符串都当作校验证书
           if (v.ins === true || v.ins === 'true' || v.ins === '1') n.ins = true
+          // 允许节点显式配置连接池回收参数；未配置时留空，生成阶段自动套用默认值 30 / 30 / 0
+          for (const [kebab, camel] of [
+            ['idle-session-check-interval', 'idleSessionCheckInterval'],
+            ['idle-session-timeout', 'idleSessionTimeout'],
+            ['min-idle-session', 'minIdleSession']
+          ]) {
+            const raw = v[kebab] !== undefined ? v[kebab] : v[camel]
+            if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+              const s = String(raw).trim()
+              const num = Number(s)
+              if (!/^\d+$/.test(s) || !Number.isInteger(num) || num < 0 || num > 86400)
+                return json({ ok: false, msg: `「${name}」的 ${kebab} 需为 0-86400 的整数` }, 400)
+              n[kebab] = num
+            }
+          }
         } else {
           if (v.ports) n.ports = String(v.ports).trim()
           // 空就是不混淆。以前把空值兜底成 salamander，配上空密码，mihomo 直接拒绝整份配置
@@ -2752,6 +2940,19 @@ async function apiRoute(req, url, event) {
       }
       const orphan = refd.find(x => !clean[x.key])
       if (orphan) return json({ ok: false, msg: `策略「${orphan.name}」仍引用自有节点「${orphan.key}」，请先改它的分流目标，或保留该节点后再保存` }, 400)
+
+      // 节点组同样引用自有节点：删掉成员前先挡住，同时避免节点名和节点组撞名
+      const existingGroups = await loadGroups()
+      for (const g of existingGroups) {
+        for (const m of (Array.isArray(g.members) ? g.members : [])) {
+          const k = groupMemberKey(m)
+          if (k && !clean[k])
+            return json({ ok: false, msg: `节点组「${g.name}」仍包含自有节点「${k}」，请先在节点组里移除该节点后再保存` }, 400)
+        }
+      }
+      const grpNameSet = new Set(existingGroups.map(g => g.name))
+      const dupGrp = Object.values(clean).find(n => grpNameSet.has(n.name))
+      if (dupGrp) return json({ ok: false, msg: `节点名称「${dupGrp.name}」与现有节点组重名，客户端会拒绝加载` }, 400)
 
       await kvPut('nodes', clean)
       return json({ ok: true, own: clean })
@@ -2819,7 +3020,7 @@ async function apiRoute(req, url, event) {
     if (!bk || bk.app !== 'cf-sub-worker' || !bk.data || typeof bk.data !== 'object') return json({ ok: false, msg: '这不是本服务导出的备份文件' }, 400)
     if (bk.version !== 1) return json({ ok: false, msg: `备份格式版本（${bk.version}）不认识，请用同一版本导出的文件` }, 400)
     const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v)
-    const shape = { settings: isObj, nodes: isObj, upstreams: Array.isArray, overrides: isObj, profiles: Array.isArray, policies: Array.isArray, lib: isObj, chains: Array.isArray }
+    const shape = { settings: isObj, nodes: isObj, upstreams: Array.isArray, overrides: isObj, profiles: Array.isArray, policies: Array.isArray, lib: isObj, chains: Array.isArray, groups: Array.isArray }
     for (const k of Object.keys(bk.data)) {
       // hasOwnProperty 而不是 shape[k]：键名是 __proto__、toString 时 shape[k] 会取到原型上的东西
       if (!Object.prototype.hasOwnProperty.call(shape, k)) return json({ ok: false, msg: `备份里有不认识的项「${k}」` }, 400)
@@ -2909,11 +3110,15 @@ const ruleVal = x => { const s = String(x || '').trim(); return s && !/[,\x00-\x
 
 // 把策略的 target 解析成客户端里真实存在的组名 / 节点名。
 // 指向的地区若当前没有节点，退回 🚀 节点选择，避免产生悬空引用让客户端拒绝整份配置。
-function resolveTarget(t, liveKeys, own, chains, rejectMissing = false) {
+function resolveTarget(t, liveKeys, own, chains, rejectMissing = false, groups = null) {
   const missing = rejectMissing ? 'REJECT' : '🚀 节点选择'
   if (t === 'direct') return 'DIRECT'
   if (t === 'reject') return 'REJECT'
   if (t === 'all') return '🚀 节点选择'
+  if (String(t).startsWith('grp:')) {
+    const g = (groups || []).find(x => x.id === String(t).slice(4))
+    return g ? g.name : missing
+  }
   if (String(t).startsWith('chain:')) {
     const c = (chains || []).find(x => x.id === String(t).slice(6))
     return c ? c.name : missing
@@ -2938,25 +3143,45 @@ function targetList(p) {
 }
 
 // 解析成客户端里真实存在的名字，去重后保持选择顺序
-function resolveTargets(p, liveKeys, own, chains) {
+function resolveTargets(p, liveKeys, own, chains, groups = null) {
   const out = []
   const rejectMissing = !!(p.strict && p.rejectMissing)
   for (const t of targetList(p)) {
-    const r = resolveTarget(t, liveKeys, own, chains, rejectMissing)
+    const r = resolveTarget(t, liveKeys, own, chains, rejectMissing, groups)
     if (r && !out.includes(r)) out.push(r)
   }
   return out.length ? out : [rejectMissing ? 'REJECT' : '🚀 节点选择']
 }
 
 // 策略组内的候选项。strict 只放选定的目标：目标全挂就断，不静默回落到别的地区。
-function policyMembers(p, targets, allN, regionNames) {
+function policyMembers(p, targets, allN, regionNames, grpNames) {
   const out = []
   const add = x => { if (x && !out.includes(x)) out.push(x) }
   ;(Array.isArray(targets) ? targets : [targets]).forEach(add)
   if (p.strict) return out
   add('🚀 节点选择'); add('DIRECT')
+  ;(grpNames || []).forEach(add)
   regionNames.forEach(add); allN.forEach(add)
   return out
+}
+
+// AnyTLS 客户端连接池回收默认参数：定期清理闲置会话，避免服务端连接堆积
+const ANYTLS_POOL_DEFAULTS = {
+  'idle-session-check-interval': 30,
+  'idle-session-timeout': 30,
+  'min-idle-session': 0
+}
+function anytlsPoolNum(n, kebab, camel, def) {
+  const raw = n && n[kebab] !== undefined && n[kebab] !== null && String(n[kebab]).trim() !== ''
+    ? n[kebab]
+    : (n && n[camel] !== undefined && n[camel] !== null && String(n[camel]).trim() !== '' ? n[camel] : undefined)
+  if (raw === undefined) return def
+  const v = Number(raw)
+  return Number.isInteger(v) && v >= 0 ? v : def
+}
+function sbDuration(sec) {
+  const s = Math.max(1, parseInt(sec, 10) || DEFAULT_GROUP_INTERVAL)
+  return s % 60 === 0 ? `${s / 60}m` : `${s}s`
 }
 
 function looksIP(s) {
@@ -2998,10 +3223,12 @@ function requoteFlow(t) {
   return parts.length ? `{ ${parts.join(', ')} }` : '{}'
 }
 
-function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
+function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
   const Y = JSON.stringify
+  const autoOn = SET.autoSelect !== false
+  const autoIv = (() => { const n = parseInt(SET.autoSelectInterval, 10); return Number.isFinite(n) && n >= 60 && n <= 86400 ? n : DEFAULT_AUTO_SELECT_INTERVAL })()
   // 站点设置里的域名同样要能安全地拼进规则行：拆开一行多个的、剥掉通配符前缀、丢掉不像域名的
   const dl = a => [...new Set((a || []).flatMap(splitDomains))]
   const FORCED = dl(SET.proxyDomains)
@@ -3010,12 +3237,14 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
   const upN = up.map(n => n.name)
   const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
-  const ch = resolveChains(chains, pool || up, own, liveKeys)
-  const allN = [...ownN, ...upN, ...ch.map(c => c.name)]
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
+  const grps = resolveGroups(groups, own, [...ownN, ...upN, ...regionNames])
+  const grpNames = grps.map(g => g.name)
+  const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name))
+  const allN = [...ownN, ...upN, ...ch.map(c => c.name)]
   const act = (policies || []).filter(p => p.enabled !== false)
   // 策略组名就是规则目标，两处必须是同一个字符串；清洗后撞名的，后来者补序号
-  const pName = new Map(), usedP = new Set()
+  const pName = new Map(), usedP = new Set(grpNames)
   for (const p of act) {
     let nm = ruleName(p.name)
     for (let k = 2; usedP.has(nm); k++) nm = `${ruleName(p.name)} ${k}`
@@ -3062,6 +3291,9 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
         `    sni: ${Y(String(n.sni || n.s))}`,
         `    client-fingerprint: chrome`,
         `    skip-cert-verify: ${n.ins ? 'true' : 'false'}`,
+        `    idle-session-check-interval: ${anytlsPoolNum(n, 'idle-session-check-interval', 'idleSessionCheckInterval', ANYTLS_POOL_DEFAULTS['idle-session-check-interval'])}`,
+        `    idle-session-timeout: ${anytlsPoolNum(n, 'idle-session-timeout', 'idleSessionTimeout', ANYTLS_POOL_DEFAULTS['idle-session-timeout'])}`,
+        `    min-idle-session: ${anytlsPoolNum(n, 'min-idle-session', 'minIdleSession', ANYTLS_POOL_DEFAULTS['min-idle-session'])}`,
         `    udp: true`)
     } else {
       L.push(
@@ -3088,6 +3320,11 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
       if (noObfs && (k === 'obfs' || k === 'obfs-password')) continue
       lines.push(`    ${k}: ${kvOut(k, kv[k])}`)
     }
+    if (unquote(kv.type || '') === 'anytls') {
+      for (const [k, def] of Object.entries(ANYTLS_POOL_DEFAULTS)) {
+        if (kv[k] === undefined || kv[k] === null || String(kv[k]).trim() === '') lines.push(`    ${k}: ${def}`)
+      }
+    }
     return lines
   }
 
@@ -3104,13 +3341,23 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
     pl += lines.join('\n') + '\n\n'
   })
 
+  // 负载均衡节点组（load-balance）：成员已按 Profile 过滤，绝不输出空组
+  const lbGroups = grps.map(g => [
+    `  - name: ${Y(g.name)}`,
+    `    type: load-balance`,
+    `    strategy: ${g.strategy}`,
+    `    proxies: [${q(g.members)}]`,
+    `    url: ${/^[a-z]+:\/\/[^\s"'#[\]{},]+$/i.test(g.url) ? g.url : Y(g.url)}`,
+    `    interval: ${g.interval}`
+  ].join('\n')).join('\n')
+
   // 策略组 —— 每条启用的策略一个 select 组
   const polGroups = act.map(p => {
-    const t = resolveTargets(p, liveKeys, own, ch)
+    const t = resolveTargets(p, liveKeys, own, ch, grps)
     return [
       `  - name: ${Y(pName.get(p))}`,
       `    type: select`,
-      `    proxies: [${q(policyMembers(p, t, allN, regionNames))}]`
+      `    proxies: [${q(policyMembers(p, t, allN, regionNames, grpNames))}]`
     ].join('\n')
   }).join('\n')
 
@@ -3237,16 +3484,18 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
     `proxy-groups:`,
     `  - name: "🚀 节点选择"`,
     `    type: select`,
-    `    proxies: [${q([...allN, ...regionNames, 'DIRECT'])}]`,
+    `    proxies: [${q([...grpNames, ...allN, ...regionNames, 'DIRECT'])}]`,
     // 一个节点都没有时不能生成：空的 url-test 组会让 mihomo 报 use or proxies missing
-    ...(allN.length ? [
+    ...(autoOn && allN.length ? [
       `  - name: "♻️ 自动选择"`,
       `    type: url-test`,
       `    proxies: [${q(allN)}]`,
       `    url: http://www.gstatic.com/generate_204`,
-      `    interval: 300`,
-      `    tolerance: 50`
+      `    interval: ${autoIv}`,
+      `    tolerance: 50`,
+      `    lazy: true`
     ] : []),
+    lbGroups,
     polGroups,
     regionGroups,
     ``,
@@ -3586,7 +3835,7 @@ const sbRuleSet = (tag, repo) => ({
 
 // 目标 sing-box 1.12+（anytls 本身就要 1.12），兼容到 1.14：
 // DNS 用新格式、geoip/geosite 换规则集、嗅探与 DNS 劫持用规则动作、必须有 default_domain_resolver
-function genSB(up, policies, lib, own, st, chains, pool) {
+function genSB(up, policies, lib, own, st, chains, pool, groups) {
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
   // 转不出 outbound 的节点必须在这里就整个剔掉，后面所有分组都基于过滤后的 up。
@@ -3603,10 +3852,15 @@ function genSB(up, policies, lib, own, st, chains, pool) {
   const ownN = Object.values(ownKept).map(n => n.name)
   const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
+  const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
+  // sing-box 原生不支持 load-balance：按可见且可转出 outbound 的自有节点过滤后，兼容映射为 urltest
+  const grps = resolveGroups(groups, ownKept, [...ownN, ...upOut.map(o => o.tag), ...regionNames])
+  const grpNames = grps.map(g => g.name)
   // 链式 outbound：复制落地节点的 outbound，改 tag，加 detour 指向中转。
   // 落地本身转不出 outbound（协议不认识）时整条链跳过，绝不留悬空引用。
   const chOut = []
-  for (const c of resolveChains(chains, pool || up, ownKept, liveKeys)) {
+  for (const c of resolveChains(chains, pool || up, ownKept, liveKeys, grps)) {
+    if (grpNames.includes(c.name)) continue
     const o = toSB({ ...c.land, name: c.name })
     if (!o) continue
     o.detour = c.via === 'DIRECT' ? 'direct-out' : c.via === 'REJECT' ? 'block-out' : c.via
@@ -3614,7 +3868,6 @@ function genSB(up, policies, lib, own, st, chains, pool) {
   }
   const ch = chOut.map(o => ({ id: (chains || []).find(x => x.name === o.tag)?.id, name: o.tag }))
   const allN = [...ownN, ...upOut.map(o => o.tag), ...chOut.map(o => o.tag)]
-  const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
   const act = (policies || []).filter(p => p.enabled !== false)
 
   // Clash 里的 DIRECT / REJECT 在 sing-box 中是具名 outbound
@@ -3628,6 +3881,13 @@ function genSB(up, policies, lib, own, st, chains, pool) {
     ...chOut
   ]
 
+  // 负载均衡节点组 → sing-box 兼容映射为 urltest
+  grps.forEach(g => outbounds.push({
+    type: 'urltest', tag: g.name,
+    outbounds: g.members,
+    url: g.url, interval: sbDuration(g.interval)
+  }))
+
   // 地区 url-test 组
   liveR.forEach(r => outbounds.push({
     type: 'urltest', tag: `${r.flag} ${r.cn}`,
@@ -3635,14 +3895,14 @@ function genSB(up, policies, lib, own, st, chains, pool) {
     url: 'http://www.gstatic.com/generate_204', interval: '5m'
   }))
   // 全局选择组
-  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: [...allN, ...regionNames, 'direct-out'] })
+  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: [...grpNames, ...allN, ...regionNames, 'direct-out'] })
 
   // 策略组
   act.forEach(p => {
-    const t = resolveTargets(p, liveKeys, ownKept, ch)
+    const t = resolveTargets(p, liveKeys, ownKept, ch, grps)
     outbounds.push({
       type: 'selector', tag: p.name,
-      outbounds: policyMembers(p, t, allN, regionNames).map(mapTag)
+      outbounds: policyMembers(p, t, allN, regionNames, grpNames).map(mapTag)
     })
   })
 
@@ -3898,10 +4158,12 @@ function airportToSR(n) {
   return null
 }
 
-function genSR(blacklist, up, policies, lib, own, st, chains, pool) {
+function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
   const FORCED = SET.proxyDomains || []
+  const autoOn = SET.autoSelect !== false
+  const autoIv = (() => { const n = parseInt(SET.autoSelectInterval, 10); return Number.isFinite(n) && n >= 60 && n <= 86400 ? n : DEFAULT_AUTO_SELECT_INTERVAL })()
   // 链式在 SR 里没有忠实的 Relay 映射：硬塞落地会变成不带中转的直连、出口 IP 全变，故整条略过（同 genShare）。
   void chains
   void pool
@@ -3934,6 +4196,9 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool) {
   const liveR = REGIONS.filter(r => upKept.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
+  const srGroups = (groups || []).map(g => g ? { ...g, name: srName(g.name) } : g)
+  const grps = resolveGroups(srGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
+  const grpNames = grps.map(g => g.name)
   const allN = [...ownNames, ...upKept.map(n => n.name)]
   const act = (policies || []).filter(p => p.enabled !== false)
 
@@ -3943,27 +4208,30 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool) {
     .filter(x => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(x))
   const dnsServer = [...new Set(dnsIP.length ? dnsIP : ['223.5.5.5', '1.1.1.1', '8.8.8.8']), 'system'].join(', ')
 
-  const groups = []
+  const srOutGroups = []
   // 默认选中列表第一项。地区 url-test（尤其日本机场）经常超时，放首位会让整机没网。
-  // 自有节点在前，DIRECT 保底，机场地区组放后面。
-  const selectMembers = [...ownNames, 'DIRECT', ...regionNames, ...upKept.map(n => n.name)].filter((x, i, a) => x && a.indexOf(x) === i)
-  groups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
-  if (allN.length) {
-    groups.push(`♻️ 自动选择 = url-test, ${allN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50`)
+  // 节点组与自有节点在前，DIRECT 保底，机场地区组放后面。
+  const selectMembers = [...grpNames, ...ownNames, 'DIRECT', ...regionNames, ...upKept.map(n => n.name)].filter((x, i, a) => x && a.indexOf(x) === i)
+  srOutGroups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
+  if (autoOn && allN.length) {
+    srOutGroups.push(`♻️ 自动选择 = url-test, ${allN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
+  }
+  for (const g of grps) {
+    srOutGroups.push(`${g.name} = url-test, ${g.members.join(', ')}, url=${g.url}, interval=${g.interval}`)
   }
   for (const r of liveR) {
     const ns = upKept.filter(n => n.region === r.key).map(n => n.name)
     if (!ns.length) continue
-    groups.push(`${r.flag} ${r.cn} = url-test, ${ns.join(', ')}, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50`)
+    srOutGroups.push(`${r.flag} ${r.cn} = url-test, ${ns.join(', ')}, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50`)
   }
   for (const p of act) {
-    const t = resolveTargets(p, liveKeys, ownKept, null).map(srName)
+    const t = resolveTargets(p, liveKeys, ownKept, null, grps).map(srName)
     // 不要用 policyMembers：Clash 非严格组会塞进每一个节点，SR 组保持小。
     const mem = []
     const add = x => { if (x && !mem.includes(x)) mem.push(x) }
     t.forEach(add)
     if (!p.strict) { add('🚀 节点选择'); add('DIRECT') }
-    groups.push(`${srName(p.name)} = select, ${mem.join(', ')}`)
+    srOutGroups.push(`${srName(p.name)} = select, ${mem.join(', ')}`)
   }
 
   const rules = []
@@ -4003,7 +4271,7 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool) {
     ...upLines,
     ``,
     `[Proxy Group]`,
-    ...groups,
+    ...srOutGroups,
     ``,
     `[Rule]`,
     ...rules
@@ -4379,10 +4647,12 @@ code{background:var(--bg);border:1px solid var(--bd2);border-radius:5px;padding:
 .uplist{display:grid;gap:7px}
 .uplist.own{grid-template-columns:auto auto auto minmax(0,1fr) auto auto auto}
 .uplist.src{grid-template-columns:auto auto auto minmax(0,1fr) auto auto auto auto auto auto}
+.uplist.grp{grid-template-columns:auto auto auto minmax(0,1fr) auto auto auto auto}
 .uplist.chain{grid-template-columns:auto auto minmax(0,1fr) auto auto auto auto}
 .uplist.kv{grid-template-columns:auto minmax(0,1fr)}
-.up.chain .hop{background:var(--bg);border:1px solid var(--bd2);border-radius:6px;padding:1.5px 7px;font-size:12px}
-.up.chain .hop.gone{color:var(--warn);border-color:var(--warnBd);border-style:dashed}
+.up.chain .hop,.up.grp .hop{background:var(--bg);border:1px solid var(--bd2);border-radius:6px;padding:1.5px 7px;font-size:12px}
+.up.chain .hop.gone,.up.grp .hop.gone{color:var(--warn);border-color:var(--warnBd);border-style:dashed}
+.up.grp .u{display:flex;flex-wrap:wrap;gap:5px;align-items:center;white-space:normal}
 .up.chain .arw{color:var(--tx4);margin:0 7px}
 .uplist.lib{grid-template-columns:minmax(0,auto) minmax(0,1fr) auto auto auto}
 .uplist > .blank,.uplist > .empty{grid-column:1/-1}
@@ -4406,7 +4676,7 @@ code{background:var(--bg);border:1px solid var(--bd2);border-radius:5px;padding:
 .up.src .tgt.lnk{cursor:pointer}
 .up.src .tgt.lnk:hover{border-color:var(--tx4)}
 /* 局部刷新期间给卡片一点反馈，但不换骨架屏——那会整块闪 */
-#nodecard.busy,#chaincard.busy,.card.busy{opacity:.55;transition:opacity .2s;pointer-events:none}
+#nodecard.busy,#chaincard.busy,#grpcard.busy,.card.busy{opacity:.55;transition:opacity .2s;pointer-events:none}
 .bar{height:4px;border-radius:2px;background:var(--bd2);overflow:hidden;width:46px;align-self:center}
 .bar i{display:block;height:100%;background:var(--ok);border-radius:2px;transition:width .3s var(--e)}
 .bar.hot i{background:var(--warn)}
@@ -4621,7 +4891,7 @@ input.bad:focus,textarea.bad:focus{border-color:var(--warn);box-shadow:0 0 0 3.5
   .up > span:empty:not(.dot){display:none}
   .uplist.kv .up::after{display:none}
   .up.src .snap,.up.src .err{margin-left:0;display:block}
-  .up.chain .u{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+  .up.chain .u,.up.grp .u{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
   .up.chain .arw{margin:0 2px}
   .uplist.kv .up{display:grid;grid-template-columns:minmax(0,1fr)}
   .uplist.kv .up .nm{font-size:12px;color:var(--tx3);font-weight:500}
@@ -4734,7 +5004,7 @@ const api = async (p, b) => {
   return { ok:false, msg:\`\${hint}（HTTP \${r.status}）\` }
 }
 const icon = (n, cls = '') => \`<svg class="ic \${cls}" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><use href="#i-\${n}"/></svg>\`
-let TAB = 'node', ST = null, POL = null, OWN = null, PRF = null, PF = '', SET = null, CH = null
+let TAB = 'node', ST = null, POL = null, OWN = null, PRF = null, PF = '', SET = null, CH = null, GRP = null
 const TABS = [['node','节点'],['sub','订阅'],['pol','分流策略'],['lib','域名库'],['set','设置']]
 // 当前 tab 记在地址栏的 # 上：刷新不跳回首页，也能直接把某一页的地址发给自己
 const hashTab = () => { const h = location.hash.slice(1); return TABS.some(t => t[0] === h) ? h : '' }
@@ -5406,6 +5676,7 @@ async function dash(skip){
   if (!ST) jobs.push(api('/api/state').then(r => { ST = r }))
   if (TAB === 'node' && !OWN) jobs.push(api('/api/own').then(r => { OWN = r }))
   if ((TAB === 'node' || TAB === 'set') && !SET) jobs.push(api('/api/settings').then(r => { SET = r }))
+  if (TAB === 'node' && !GRP) jobs.push(api('/api/groups').then(r => { GRP = r }))
   if (TAB === 'node' && !CH) jobs.push(api('/api/chains').then(r => { CH = r }))
   if (TAB === 'sub' && !PRF) jobs.push(api('/api/profiles').then(r => { PRF = r }))
   if ((TAB === 'pol' || TAB === 'lib') && !POL) jobs.push(api('/api/policies?pf=' + encodeURIComponent(PF)).then(r => { POL = r }))
@@ -5448,7 +5719,7 @@ window.go = t => {
   if (t === TAB) return
   TAB = t
   if (location.hash.slice(1) !== t) history.replaceState(null, '', '#' + t)
-  const need = (t === 'node' && (!OWN || !SET || !CH)) || (t === 'sub' && !PRF) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
+  const need = (t === 'node' && (!OWN || !SET || !CH || !GRP)) || (t === 'sub' && !PRF) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
   // tab 高亮立即切过去，让点击有即时反馈
   document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('on', b.dataset.t === t); b.setAttribute('aria-selected', b.dataset.t === t) })
   if (need) tabSkeleton()
@@ -5490,9 +5761,31 @@ function viewNode(){
   h += ST.upstreams.map(upRow).join('') || blankHTML('link', '还没有订阅源', '添加机场的订阅链接，节点会按地区归类、统一命名。')
   h += '</div></div>'
   h += \`<div class="card anim" style="animation-delay:.05s" id="owncard">\${ownCardInner()}</div>\`
-  h += \`<div class="card anim" style="animation-delay:.08s" id="chaincard">\${chainCardInner()}</div>\`
-  h += \`<div class="card anim" style="animation-delay:.10s" id="nodecard">\${nodeCardInner()}</div>\`
+  h += \`<div class="card anim" style="animation-delay:.07s" id="grpcard">\${grpCardInner()}</div>\`
+  h += \`<div class="card anim" style="animation-delay:.09s" id="chaincard">\${chainCardInner()}</div>\`
+  h += \`<div class="card anim" style="animation-delay:.11s" id="nodecard">\${nodeCardInner()}</div>\`
   return h + '<div class="foot anim" style="animation-delay:.14s">节点每小时自动刷新，上游故障时沿用缓存</div>'
+}
+
+function grpCardInner(){
+  const gs = (GRP && GRP.groups) || []
+  let h = \`<div class="ttl">负载均衡节点组<span class="sub">同区均衡</span><span class="sp">
+    <button class="sm g" onclick="editGroup(null)">\${icon('plus','s')}新建</button></span></div>
+    <div class="desc">把同区域的多个自有节点合成为 <code>load-balance</code> 代理组，供「🚀 节点选择」与分流策略引用。默认按目标网站一致性哈希分流（不跳 IP），sing-box 自动兼容映射为 <code>urltest</code>。</div>\`
+  if (!GRP) return h + '<div class="empty">加载中…</div>'
+  if (!GRP.ok) return h + errHTML(GRP)
+  h += '<div class="uplist grp">'
+  h += gs.map(g => \`<div class="up grp \${g.enabled===false?'off':''}" data-id="\${esc(g.id)}">
+      <span class="dot \${g.missing?'bad':''}"></span>
+      <span class="nm">\${esc(g.name)}</span>
+      <span class="tgt">\${g.strategy==='round-robin'?'轮询':'一致性哈希'}</span>
+      <span class="u">\${(g.resolved||[]).map(m => \`<span class="hop \${m.gone?'gone':''}">\${m.gone?'节点已不存在':esc(m.name)}</span>\`).join('')}</span>
+      <span class="tgt" data-tip="健康检查间隔">\${esc(String(g.interval||180))}s</span>
+      <button class="sw" data-on="\${g.enabled===false?0:1}" data-tip="\${g.enabled===false?'启用':'停用'}" role="switch" aria-checked="\${g.enabled!==false}" aria-label="启用这个节点组" onclick="grpAct('toggle',\${jsq(g.id)},this)"><i></i></button>
+      <button class="ib" data-tip="编辑" aria-label="编辑" onclick="editGroup(\${jsq(g.id)})">\${icon('edit')}</button>
+      <button class="ib dl" data-tip="删除" aria-label="删除" onclick="delGroup(\${jsq(g.id)})">\${icon('trash')}</button>
+    </div>\`).join('') || '<div class="empty">还没有负载均衡节点组</div>'
+  return h + '</div>'
 }
 
 const protoName = n => n.type === 'vless' ? (n.net === 'ws' ? 'VLESS WS' : n.net === 'xhttp' ? 'VLESS XHTTP' : 'VLESS Reality') : n.type === 'anytls' ? 'AnyTLS' : 'Hysteria2'
@@ -5722,7 +6015,7 @@ function profCard(x, i, o, c){
       <button class="ib tl" data-tip="预览配置内容" aria-label="预览配置内容" onclick="previewSub(\${i})">\${icon('eye')}</button>
     </div>
     <div class="sum">\${sumOf(x.own,o.own,'自有节点')} · \${sumOf(x.ups,o.ups,'机场')} · \${sumOf(x.regions,regionOpts(o),'地区')} · \${Array.isArray(x.policies) ? \`<b>专属策略 \${x.policies.length} 条</b>\` : sumOf(x.pols,o.pols,'策略') + '（继承）'}</div>
-    \${lost.length ? \`<div class="seen warn">\${icon('warn','s')}<span>这份订阅不含\${lost.length > 1 ? '这些' : '这条'}严格策略指向的自建节点：\${lost.slice(0, 3).map(esc).join('、')}\${lost.length > 3 ? \` 等 \${lost.length} 条\` : ''}。目标缺失时会按策略设置拒绝连接或回落到「🚀 节点选择」</span></div>\` : ''}
+    \${lost.length ? \`<div class="seen warn">\${icon('warn','s')}<span>这份订阅不含\${lost.length > 1 ? '这些' : '这条'}严格策略指向的自建节点或节点组：\${lost.slice(0, 3).map(esc).join('、')}\${lost.length > 3 ? \` 等 \${lost.length} 条\` : ''}。目标缺失时会按策略设置拒绝连接或回落到「🚀 节点选择」</span></div>\` : ''}
     <div class="seen">\${icon('clock','s')}\${last
       ? \`<span>\${ago(last.at)}拉取 · \${esc(clientName(last.ua))}\${last.country ? ' · ' + flagOf(last.country) : ''}</span><button class="xs g" onclick="showHits(\${i})">\${hits.length} 个客户端</button>\`
       : '<span>还没有客户端拉取过</span>'}</div>
@@ -5871,6 +6164,7 @@ function viewSet(){
       \${row('直连域名', list(st.directDomains))}
       \${row('直连 IP', list(st.directIPs))}
       \${row('强制代理', list(st.proxyDomains))}
+      \${row('自动选择', st.autoSelect === false ? '关闭（不生成「♻️ 自动选择」全量测速组）' : \`开启 · 每 \${esc(String(st.autoSelectInterval || 1800))} 秒测速\`)}
     </div>
   </div>
   <div class="card anim" style="animation-delay:.04s">
@@ -6618,16 +6912,28 @@ window.editSettings = async () => {
     <div class="fg"><label class="lb" for="stpx">强制走代理的域名<span class="opt">每行一个</span></label>
       <textarea id="stpx" placeholder="relay.example.com" style="min-height:70px">\${esc((st.proxyDomains||[]).join('\\n'))}</textarea>
       <div class="hint">规则生成在<b>所有直连规则之前</b>，是唯一能从「整个域名直连」里把个别子域名拎出来的位置。
-        用途：某个子域名在直连时被劫持（证书报错、跳到不相干的网站），而同域名下别的服务又必须直连。</div></div>\`
-  const box = await modal({ title:'站点设置', html, ok:'保存', wide:true, onSubmit: async b => {
+        用途：某个子域名在直连时被劫持（证书报错、跳到不相干的网站），而同域名下别的服务又必须直连。</div></div>
+    <div class="fg"><label class="lb">自动选择分组（♻️ 自动选择）</label>
+      <div class="row"><button class="sw" id="stas" data-on="\${st.autoSelect === false ? 0 : 1}" aria-label="生成自动选择分组"><i></i></button>
+        <span class="hint" style="margin:0">开启时生成全量节点的 <code>url-test</code> 自动测速组；关闭可消除周期性全量测速并发脉冲。</span></div>
+      <div class="row" style="margin-top:8px">
+        <input id="staiv" class="mono" inputmode="numeric" value="\${esc(String(st.autoSelectInterval || 1800))}" placeholder="1800" style="max-width:140px">
+        <span class="hint" style="margin:0">全量测速间隔（秒），默认 1800 秒（30 分钟），范围 60-86400。</span></div></div>\`
+  const box = await modal({ title:'站点设置', html, ok:'保存', wide:true, onMount: b => bindSwitch(b), onSubmit: async b => {
     const lines2 = sel => b.querySelector(sel).value.split('\\n').map(x => x.trim()).filter(Boolean)
     const bad = lines2('#stip').find(x => !/^(\\d{1,3}\\.){3}\\d{1,3}$/.test(x))
     if (bad) return { msg:'「' + bad + '」不是合法的 IPv4 地址', field:'stip' }
+    const ivRaw = b.querySelector('#staiv').value.trim()
+    const ivNum = Number(ivRaw)
+    if (ivRaw && (!/^\\d+$/.test(ivRaw) || !Number.isInteger(ivNum) || ivNum < 60 || ivNum > 86400))
+      return { msg:'自动选择测速间隔需为 60-86400 秒的整数', field:'staiv' }
     const r = await api('/api/settings', {
       domain: b.querySelector('#stdm').value.trim(),
-      directDomains: lines2('#stdd'), directIPs: lines2('#stip'), proxyDomains: lines2('#stpx')
+      directDomains: lines2('#stdd'), directIPs: lines2('#stip'), proxyDomains: lines2('#stpx'),
+      autoSelect: b.querySelector('#stas').dataset.on === '1',
+      autoSelectInterval: ivRaw ? ivNum : 1800
     })
-    if (!r.ok) return { msg: r.msg || '保存失败', field: /IP/.test(r.msg || '') ? 'stip' : 'stdm' }
+    if (!r.ok) return { msg: r.msg || '保存失败', field: /间隔/.test(r.msg || '') ? 'staiv' : /IP/.test(r.msg || '') ? 'stip' : 'stdm' }
     SET = { ok:true, settings: r.settings, dnsGroups: (SET && SET.dnsGroups) || [] }
     return null
   }})
@@ -6674,6 +6980,13 @@ window.editOwn = async (key) => {
       <div class="fg"><label class="lb">证书</label>
         \${selectHTML('oins', [{v:'0',label:'校验证书（正规证书，推荐）'},{v:'1',label:'跳过校验（只有自签证书才需要）'}], n.ins ? '1' : '0')}
         <div class="hint">SNI 留空时用服务器地址。</div></div>
+      <div class="fg"><label class="lb">连接池回收参数<span class="opt">可选，留空用默认 30 / 30 / 0</span></label>
+        <div class="row">
+          <input id="oaic" class="mono" inputmode="numeric" value="\${esc(n['idle-session-check-interval'] !== undefined ? String(n['idle-session-check-interval']) : '')}" placeholder="检查间隔 30">
+          <input id="oait" class="mono" inputmode="numeric" value="\${esc(n['idle-session-timeout'] !== undefined ? String(n['idle-session-timeout']) : '')}" placeholder="空闲超时 30">
+          <input id="oami" class="mono" inputmode="numeric" value="\${esc(n['min-idle-session'] !== undefined ? String(n['min-idle-session']) : '')}" placeholder="最小空闲 0">
+        </div>
+        <div class="hint">Clash / Mihomo 下的 <code>idle-session-check-interval</code>、<code>idle-session-timeout</code> 与 <code>min-idle-session</code>，留空使用默认值。</div></div>
     </div>
     \${isNew ? '' : \`<div class="fg"><label class="lb">节点标识<span class="opt">自动生成，不可改</span></label>
       <input class="mono" value="\${esc(key || '')}" disabled>
@@ -6772,6 +7085,14 @@ window.editOwn = async (key) => {
       np.flow = np.net === 'tcp' ? 'xtls-rprx-vision' : ''
     } else if (t === 'anytls') {
       np.ins = selValue(b.querySelector('#oins')) === '1'
+      for (const [id2, key2] of [['oaic', 'idle-session-check-interval'], ['oait', 'idle-session-timeout'], ['oami', 'min-idle-session']]) {
+        const s2 = val(id2)
+        if (!s2) continue
+        const num = Number(s2)
+        if (!/^\\d+$/.test(s2) || !Number.isInteger(num) || num < 0 || num > 86400)
+          return { msg: key2 + ' 需为 0-86400 的整数', field: id2 }
+        np[key2] = num
+      }
     } else {
       np.ports = val('oports'); np.obfs = val('oobfs'); np.opwd = val('oopwd')
     }
@@ -6786,14 +7107,14 @@ window.editOwn = async (key) => {
     return null
   }})
   if (!box) return
-  POL = null; PRF = null; CH = null
+  POL = null; PRF = null; CH = null; GRP = null
   toast(isNew ? '已添加' : '已保存')
   dash(true)
 }
 
 window.delOwn = async (key) => {
   const n = ((OWN && OWN.own) || {})[key] || { name: key }
-  if (!await modal({title:'删除自有节点', desc:\`「\${n.name}」将从订阅中移除。若有策略指向它，需先改那些策略的分流目标。\`, ok:'删除', danger:true, onSubmit: async () => {
+  if (!await modal({title:'删除自有节点', desc:\`「\${n.name}」将从订阅中移除。若有策略或节点组指向它，需先修改后再删除。\`, ok:'删除', danger:true, onSubmit: async () => {
     const fresh = await api('/api/own')
     if (!fresh || !fresh.ok) return (fresh && fresh.msg) || '读取自有节点失败'
     const next = { ...((fresh.own && typeof fresh.own === 'object') ? fresh.own : {}) }
@@ -6801,7 +7122,7 @@ window.delOwn = async (key) => {
     const r = await api('/api/own', { own: next })
     return r.ok ? null : (r.msg || '删除失败')
   } })) return
-  OWN = null; POL = null; PRF = null; CH = null
+  OWN = null; POL = null; PRF = null; CH = null; GRP = null
   toast('已删除'); dash(true)
 }
 window.copyOwnLink = async (key, b) => {
@@ -6906,6 +7227,92 @@ window.addDnsPol = () => {
     <button type="button" class="ib dl" aria-label="删除这条" onclick="this.closest('[data-pi]').remove()">\${icon('trash')}</button></div>\`)
   bindSelect(b)
   const inp = b.querySelectorAll('#dpol .pdm'); if (inp.length) inp[inp.length - 1].focus()
+}
+
+// ---- 负载均衡节点组 ----
+async function reloadGroups(msg){
+  const card = document.getElementById('grpcard')
+  if (card) card.classList.add('busy')
+  GRP = await api('/api/groups')
+  POL = null; PRF = null; CH = null      // 策略目标、订阅警告、链式中转都依赖节点组
+  if (card) { card.classList.remove('busy'); card.innerHTML = grpCardInner() }
+  if (document.getElementById('chaincard')) api('/api/chains').then(c => { CH = c; const cc = document.getElementById('chaincard'); if (cc) cc.innerHTML = chainCardInner() })
+  if (msg) toast(msg)
+}
+window.grpAct = async (act, id, el) => {
+  if (act === 'toggle' && el) {
+    const row = el.closest('.up'), on = el.dataset.on === '1'
+    if (row) row.classList.toggle('off', on)
+    setSw(el, !on)
+  }
+  const r = await api('/api/groups', { act, id })
+  if (!r.ok) { toast(r.msg || '操作失败', true); return reloadGroups() }
+  if (act === 'toggle') {
+    const g = ((GRP && GRP.groups) || []).find(x => x.id === id)
+    if (g) g.enabled = g.enabled === false
+    POL = null; PRF = null; CH = null
+    toast(g && g.enabled === false ? \`「\${g.name}」已停用\` : '已启用')
+    return
+  }
+  await reloadGroups()
+}
+window.delGroup = async (id) => {
+  const g = ((GRP && GRP.groups) || []).find(x => x.id === id) || { name: id }
+  if (!await modal({ title:'删除负载均衡节点组', desc:\`「\${g.name}」将被移除。指向它的分流策略在目标缺失时会按设置拒绝连接或回落到「🚀 节点选择」。\`, ok:'删除', danger:true })) return
+  const r = await api('/api/groups', { act:'del', id })
+  if (!r.ok) return toast(r.msg || '删除失败', true)
+  await reloadGroups('已删除')
+}
+window.editGroup = async (id) => {
+  if (!GRP || !GRP.ok) return toast('节点组还没加载出来，刷新页面后再试', true)
+  const g = (GRP.groups || []).find(x => x.id === id) || { name:'', members:[], strategy:'consistent-hashing', url:(GRP.defaults && GRP.defaults.url) || 'http://www.gstatic.com/generate_204', interval:(GRP.defaults && GRP.defaults.interval) || 180 }
+  const opts = GRP.members || []
+  const strategies = GRP.strategies || [
+    { v:'consistent-hashing', label:'一致性哈希（consistent-hashing · 同站不跳 IP，推荐）' },
+    { v:'round-robin', label:'轮询（round-robin · 逐连接轮流分配）' }
+  ]
+  if (!opts.length) return toast('还没有可用的自有节点，先在上面添加自有节点', true)
+  const picked = new Set(Array.isArray(g.members) ? g.members : [])
+  const html = \`
+    <div class="fg"><label class="lb" for="gn">节点组名称</label>
+      <input id="gn" value="\${esc(g.name)}" placeholder="如 ⚖️ 美西均衡" maxlength="30">
+      <div class="hint">会作为代理组名出现在客户端里，也是分流策略里选择它时看到的名字。</div></div>
+    <div class="fg"><label class="lb">成员节点<span class="opt">仅选同区自有节点，可多选</span></label>
+      <div class="chips" id="gm">\${opts.map(o =>
+        \`<button type="button" class="chip \${picked.has(o.v)?'on':''}" data-v="\${esc(o.v)}">\${esc(o.label)}</button>\`).join('')}</div>
+      <div class="hint">订阅按自有节点白名单裁剪时会自动过滤成员；无可见成员时不生成空组。</div></div>
+    <div class="fg"><label class="lb">均衡策略</label>
+      \${selectHTML('gs', strategies, g.strategy || 'consistent-hashing')}
+      <div class="hint">仅支持同区负载均衡（<code>load-balance</code>）。默认一致性哈希按目标站点固定出口，避免登录态跳 IP。</div></div>
+    <div class="fg"><label class="lb" for="gu">健康检查 URL / 间隔（秒）</label>
+      <div class="row"><input id="gu" class="mono" value="\${esc(g.url || 'http://www.gstatic.com/generate_204')}" placeholder="http://www.gstatic.com/generate_204" spellcheck="false">
+        <input id="gi" class="mono" value="\${esc(String(g.interval || 180))}" placeholder="180" inputmode="numeric" style="max-width:110px"></div>
+      <div class="hint">默认 <code>http://www.gstatic.com/generate_204</code>，每 180 秒探测一次（范围 10-86400 秒）。</div></div>\`
+  const box = await modal({ title: id ? '编辑负载均衡节点组' : '新建负载均衡节点组', html, ok:'保存', wide:true, onMount: b => {
+    bindSelect(b)
+    b.querySelectorAll('#gm .chip').forEach(c => {
+      c.setAttribute('aria-pressed', c.classList.contains('on'))
+      c.onclick = () => { c.classList.toggle('on'); c.setAttribute('aria-pressed', c.classList.contains('on')) }
+    })
+  }, onSubmit: async b => {
+    const name = b.querySelector('#gn').value.trim()
+    if (!name) return { msg:'给这个节点组起个名字', field:'gn' }
+    if (name.includes(',')) return { msg:'节点组名称不能包含英文逗号，请换成中文逗号「，」', field:'gn' }
+    const members = [...b.querySelectorAll('#gm .chip.on')].map(c => c.dataset.v)
+    if (!members.length) return { msg:'至少选择一个自有节点', field:'gm' }
+    const strategy = selValue(b.querySelector('#gs'))
+    const url = b.querySelector('#gu').value.trim() || 'http://www.gstatic.com/generate_204'
+    if (!/^https?:\\/\\/\\S+$/.test(url)) return { msg:'健康检查 URL 需以 http:// 或 https:// 开头', field:'gu' }
+    const gi = b.querySelector('#gi').value.trim()
+    const iv = gi ? Number(gi) : 180
+    if (gi && (!/^\\d+$/.test(gi) || !Number.isInteger(iv) || iv < 10 || iv > 86400))
+      return { msg:'健康检查间隔需为 10-86400 秒的整数', field:'gi' }
+    const r = await api('/api/groups', { act:'save', id, name, members, strategy, url, interval: iv })
+    if (!r.ok) return { msg: r.msg || '保存失败', field: /成员|节点/.test(r.msg || '') && !/名称|重名/.test(r.msg || '') ? 'gm' : /URL/.test(r.msg || '') ? 'gu' : /间隔/.test(r.msg || '') ? 'gi' : 'gn' }
+    return null
+  }})
+  if (!box) return
+  await reloadGroups(id ? '已保存' : '已新建')
 }
 
 // ---- 链式代理 ----
@@ -7016,14 +7423,14 @@ window.importBackup = () => {
     const d = bk.data
     const cnt = (v, u) => Array.isArray(v) ? v.length + ' ' + u : v && typeof v === 'object' ? Object.keys(v).length + ' ' + u : '默认'
     const rows = [['导出时间', bk.at ? new Date(bk.at).toLocaleString('zh-CN', {hour12:false}) : '未知'],
-      ['订阅源', cnt(d.upstreams, '个')], ['自有节点', cnt(d.nodes, '个')], ['订阅', cnt(d.profiles, '份')],
+      ['订阅源', cnt(d.upstreams, '个')], ['自有节点', cnt(d.nodes, '个')], ['节点组', cnt(d.groups, '个')], ['订阅', cnt(d.profiles, '份')],
       ['分流策略', Array.isArray(d.policies) ? d.policies.length + ' 条' : '默认'], ['自定义域名集', cnt(d.lib, '个')],
       ['链式代理', cnt(d.chains, '条')], ['订阅源快照', Object.keys(bk.snaps || {}).length + ' 份']]
     const html = \`<div class="uplist kv">\${rows.map(([k, v]) => \`<div class="up"><span class="nm">\${k}</span><span class="u w">\${esc(v)}</span></div>\`).join('')}</div>\`
     if (!await modal({ title:'从备份恢复', desc:'当前全部配置会被备份内容替换，此操作不可撤销。拿不准的话，先导出一份当前配置。', html, ok:'恢复', danger:true, wide:true,
       onSubmit: async () => { const r = await api('/api/restore', { backup: bk }); return r.ok ? null : (r.msg || '恢复失败') } })) return
     toast('已从备份恢复')
-    ST = POL = OWN = PRF = SET = CH = null
+    ST = POL = OWN = PRF = SET = CH = GRP = null
     dash()
   }
   inp.click()

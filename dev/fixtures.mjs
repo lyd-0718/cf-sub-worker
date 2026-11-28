@@ -68,6 +68,9 @@ export function seedData(origin) {
     ],
     chains: [
       { id: 'c1', name: '🔗 AI 家宽链', via: 'own:usV2', out: 'b2::美国 04 家宽 | 住宅IP', enabled: true }
+    ],
+    groups: [
+      { id: 'us_lb', name: '⚖️ 美西均衡', members: ['own:usV2', 'own:usGoogle'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true }
     ]
   }
 }
