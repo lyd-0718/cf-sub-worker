@@ -92,6 +92,15 @@ try {
     const k = Object.keys(OWN.own).find(x => OWN.own[x].name === 'E2E-VLESS')
     delOwn(k); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 3)
     return { '链接解析填表': filled, '保存后多一行': !!k, '删除后恢复': document.querySelectorAll('.uplist.own .up').length === 3 }`)
+  await step('自有节点：AnyTLS 分享链接仍可导入', `editOwn(null); await __until(__top); const m = __top()
+    m.querySelector('#oimp').value = 'anytls://test-pass-e2e@anytls.example.com:8443?sni=anytls.example.com&insecure=0#E2E-AnyTLS'
+    m.querySelector('#oimpb').click(); await __until(() => m.querySelector('#on').value === 'E2E-AnyTLS')
+    const filled = m.querySelector('#ot').dataset.v === 'anytls' && m.querySelector('#os').value === 'anytls.example.com'
+    await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 4)
+    const k = Object.keys(OWN.own).find(x => OWN.own[x].name === 'E2E-AnyTLS'); const n = OWN.own[k]
+    delOwn(k); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('.uplist.own .up').length === 3)
+    return { '链接解析填表': filled, '按 AnyTLS 保存且校验证书': n && n.type === 'anytls' && !n.ins,
+      '删除后恢复': document.querySelectorAll('.uplist.own .up').length === 3 }`)
   await step('自有节点：WebSocket 传输切换表单字段并能保存', `editOwn(null); await __until(__top); const m = __top()
     m.querySelector('#onet .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="ws"]').click(); await __w(50)
     const swapped = m.querySelector('#fr').hidden && !m.querySelector('#fw').hidden
@@ -172,12 +181,23 @@ try {
   await page('pol')
   await step('策略列表', `return { '12 条': document.querySelectorAll('#pollist .pol').length === 12, '没有失效误报': !document.querySelector('#body .alert'), '地区目标有名字': /日本/.test(document.querySelector('#pollist .pol .tgts').textContent) }`)
   await step('新建策略：缺规则就地报错，补上后保存', `editPol(null); await __until(__top); const m = __top(); m.querySelector('#pn').value = '🧪 E2E'; await __ok()
-    const e = (m.querySelector('.ferr') || {}).textContent || ''; m.querySelector('#pd').value = 'e2e.example'; await __ok()
-    await __until(() => document.querySelectorAll('#pollist .pol').length === 13); return { '缺规则提示': /至少要有一条/.test(e), '保存成功': document.querySelectorAll('#pollist .pol').length === 13 }`)
+    const e = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#pd').value = 'e2e.example\\n198.51.100.300'; await __ok()
+    const bad = (m.querySelector('.ferr') || {}).textContent || ''
+    m.querySelector('#pd').value = 'e2e.example\\n198.51.100.17\\n2001:db8::/32'; await __ok()
+    await __until(() => document.querySelectorAll('#pollist .pol').length === 13)
+    const saved = POL.policies.find(p => p.name === '🧪 E2E')
+    return { '缺规则提示': /至少要有一条/.test(e), '非法 IP 就地报错': /有效的 IP/.test(bad),
+      '域名与 IP 一起保存': saved && saved.domains.includes('e2e.example') && saved.domains.includes('198.51.100.17/32') && saved.domains.includes('2001:db8::/32'),
+      '保存成功': document.querySelectorAll('#pollist .pol').length === 13 }`)
   await step('规则测试', `await runMatch('www.e2e.example'); const a = document.getElementById('mres').textContent
     await runMatch('https://www.youtube.com/watch?v=1'); const y = document.getElementById('mres').textContent
     await runMatch('192.0.2.77'); const ip = document.getElementById('mres').textContent
-    return { '命中新策略': /E2E/.test(a), 'YouTube 走日本': /YouTube/.test(y) && /日本/.test(y), 'IP 落到兜底并说明': /兜底/.test(ip) && /IP/.test(ip) }`)
+    await runMatch('198.51.100.17'); const i4 = document.getElementById('mres').textContent
+    await runMatch('2001:db8::5'); const i6 = document.getElementById('mres').textContent
+    return { '命中新策略': /E2E/.test(a), 'YouTube 走日本': /YouTube/.test(y) && /日本/.test(y),
+      'IP 落到兜底并说明': /兜底/.test(ip) && /IP/.test(ip), 'IPv4 命中策略': /E2E/.test(i4) && /IP-CIDR/.test(i4),
+      'IPv6 网段命中策略': /E2E/.test(i6) && /IP-CIDR6/.test(i6) }`)
   await step('删除新策略', `const i = POL.policies.findIndex(p => p.name === '🧪 E2E'); delPol(i); await __until(__top); await __ok(); await __until(() => document.querySelectorAll('#pollist .pol').length === 12); return true`)
   await step('切到某份订阅并改为专属、再改回继承', `document.querySelector('#pfsel .selb').click(); await __w(50); document.querySelector('.selp.portal .selo[data-v="phone"]').click()
     await __until(() => PF === 'phone' && POL && document.querySelector('#pollist'))
@@ -190,10 +210,11 @@ try {
   sec('域名库')
   await page('lib')
   await step('搜索域名', `filterLib('netflix.com'); return /1 个集合/.test(document.getElementById('lqc').textContent)`)
-  await step('改内置集合后恢复', `filterLib(''); editLib('media'); await __until(__top); __top().querySelector('#ld').value += '\\nextra.e2e.example'; await __ok()
+  await step('改内置集合后恢复', `filterLib(''); editLib('media'); await __until(__top); __top().querySelector('#ld').value += '\\nextra.e2e.example\\n203.0.113.17'; await __ok()
     await __until(() => /已修改/.test(document.querySelector('.uplist.lib .up[data-k="media"]').textContent))
+    const saved = POL.lib.media.domains.includes('extra.e2e.example') && POL.lib.media.domains.includes('203.0.113.17/32')
     restoreLib('media'); await __until(__top); await __ok(); await __until(() => !/已修改/.test(document.querySelector('.uplist.lib .up[data-k="media"]').textContent))
-    return true`)
+    return { '集合里保存域名和 IP': saved, '恢复原集合': !/已修改/.test(document.querySelector('.uplist.lib .up[data-k="media"]').textContent) }`)
   await step('被引用的自定义集合删不掉', `editLib(null); await __until(__top); const m = __top(); m.querySelector('#ln').value = 'E2E集'; m.querySelector('#ld').value = 'a.e2e.example'; await __ok()
     const k = Object.keys(POL.lib).find(x => POL.lib[x].name === 'E2E集')
     const r = await (await fetch('/api/policies', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ policies: [...POL.policies, { name: '引用E2E', target: 'all', presets: [k] }] }) })).json()

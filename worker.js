@@ -544,14 +544,72 @@ const splitDomains = x => {
   return parts.map(cleanDomain).filter(d => d && (parts.length === 1 || d.includes('.')))
 }
 
-// 合并策略自身的域名与它引用的预置集，去重后保持顺序
-function policyDomains(p, lib) {
+// 地址规则只匹配已有的目标 IP，不为域名额外发起 DNS 查询。单个地址规范化为 /32 或 /128。
+// 函数也用于管理端表单，所以只依赖标准 URL API，不能引用 Worker 的其它常量。
+function normalizeCIDR(input) {
+  const value = String(input || '').trim().toLowerCase()
+  const parts = value.split('/')
+  if (!value || parts.length > 2 || (parts.length === 2 && !/^\d+$/.test(parts[1]))) return ''
+  const host = parts[0]
+  if (/^\d+(?:\.\d+){3}$/.test(host)) {
+    const octets = host.split('.')
+    if (octets.some(x => (x.length > 1 && x[0] === '0') || Number(x) > 255)) return ''
+    const bits = parts.length === 2 ? Number(parts[1]) : 32
+    return bits >= 0 && bits <= 32 ? host + '/' + bits : ''
+  }
+  if (host.includes(':') && !host.includes('%')) {
+    const bits = parts.length === 2 ? Number(parts[1]) : 128
+    if (bits < 0 || bits > 128) return ''
+    try {
+      const h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+      const parsed = new URL('http://[' + h + ']/').hostname
+      return parsed.slice(1, -1) + '/' + bits
+    } catch (e) { return '' }
+  }
+  return ''
+}
+
+function looksIPEntry(input) {
+  const s = String(input || '').trim()
+  if (/^[\d.]+(?:(?:\/|:).*)?$/.test(s) && s.includes('.')) return true
+  return !/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && (s.match(/:/g) || []).length >= 2
+}
+
+function invalidIPEntry(entries) {
+  for (const item of entries || []) {
+    for (const part of String(item || '').split(/[\s,，]+/).filter(Boolean)) {
+      if (looksIPEntry(part) && !normalizeCIDR(part)) return part
+    }
+  }
+  return ''
+}
+
+// 同一输入框接受域名、IP 和网段。域名仍按原逻辑拆分与清洗。
+function splitPolicyItems(input) {
+  const parts = String(input || '').split(/[\s,，]+/).filter(Boolean)
+  const out = []
+  for (const part of parts) {
+    const cidr = normalizeCIDR(part)
+    if (cidr) out.push(cidr)
+    else if (!looksIPEntry(part)) out.push(...splitDomains(part).filter(d => parts.length === 1 || d.includes('.')))
+  }
+  return out
+}
+
+// 合并策略自身的输入与引用的集合，去重后保持顺序。
+function policyItems(p, lib, wantIP) {
   const out = [], seen = new Set()
-  const push = x => { for (const d of splitDomains(x)) if (!seen.has(d)) { seen.add(d); out.push(d) } }
+  const push = x => {
+    for (const item of splitPolicyItems(x)) {
+      if (!!normalizeCIDR(item) === wantIP && !seen.has(item)) { seen.add(item); out.push(item) }
+    }
+  }
   ;(p.presets || []).forEach(k => (lib[k]?.domains || []).forEach(push))
   ;(p.domains || []).forEach(push)
   return out
 }
+const policyDomains = (p, lib) => policyItems(p, lib, false)
+const policyCIDRs = (p, lib) => policyItems(p, lib, true)
 
 async function loadPolicies() {
   const ps = await kvGet('policies', null)
@@ -669,9 +727,8 @@ function applyProfile(prof, own, up, globalPolicies) {
   return { own: fOwn, up: fUp, policies: fPol }
 }
 
-// 严格策略指向的自有节点被这份订阅排除时，订阅里那一组会回落到「🚀 节点选择」——
-// 出口悄悄换成机场节点，正是严格模式想防的事。这里不改生成逻辑（改成断流会让
-// 不含自建节点的订阅整族断掉 Google），只把它找出来，管理端在订阅卡片上点名。
+// 严格策略指向的自有节点被订阅排除时，在管理端点名提示。策略可选择目标缺失时拒绝；
+// 旧策略默认继续回落，以免改变现有订阅的行为。
 function strictLost(prof, globals) {
   const pols = Array.isArray(prof.policies) ? prof.policies
     : (globals || []).filter(p => prof.pols === 'all' || (Array.isArray(prof.pols) && prof.pols.includes(p.id)))
@@ -1257,7 +1314,8 @@ function parseShareLineRaw(line) {
   } else if (scheme === 'anytls') {
     if (!whole) return null
     Object.assign(kv, { type: 'anytls', server: yq(host), port, password: yq(whole), udp: 'true' })
-    if (q.sni) kv.sni = yq(q.sni)
+    // v2ray-agent 等脚本导出的链接 sni 与 peer 都写，只写 peer 的也有
+    if (q.sni || q.peer) kv.sni = yq(q.sni || q.peer)
     if (q.insecure === '1' || q.allowInsecure === '1') kv['skip-cert-verify'] = 'true'
   } else return null
 
@@ -1644,8 +1702,8 @@ function shareToOwn(link) {
   if (!kv) return null
   const v = k => kv[k] === undefined ? '' : unquote(kv[k])
   const t = v('type')
-  if (t !== 'vless' && t !== 'hysteria2')
-    return { err: `这条链接是 ${t} 协议，自有节点目前只支持 VLESS Reality 与 Hysteria2` }
+  if (t !== 'vless' && t !== 'hysteria2' && t !== 'anytls')
+    return { err: `这条链接是 ${t} 协议，自有节点目前只支持 VLESS、Hysteria2 与 AnyTLS` }
   const o = { name: kv._name || '', type: t, s: v('server'), p: v('port') }
   if (t === 'vless') {
     o.u = v('uuid')
@@ -1663,6 +1721,11 @@ function shareToOwn(link) {
       o.path = w.path || '/'
       o.host = (w.headers && (w.headers.Host || w.headers.host)) || ''
     } else if (!o.pk) o.warn = '这条链接里没有 Reality 公钥（pbk），保存前要手动补上'
+  } else if (t === 'anytls') {
+    o.u = v('password')
+    o.sni = v('sni') || v('servername')
+    // 默认校验证书；只有链接明确写了 insecure 才跳过（自签证书）
+    o.ins = v('skip-cert-verify') === 'true'
   } else {
     o.u = v('password')
     o.sni = v('sni') || v('servername')
@@ -2348,6 +2411,11 @@ async function apiRoute(req, url, event) {
       }
 
       if (!Array.isArray(b.policies)) return json({ ok: false, msg: '数据格式错误' }, 400)
+      for (const x of b.policies) {
+        if (x.domains !== undefined && !Array.isArray(x.domains)) return json({ ok: false, msg: '域名与 IP 必须是列表' }, 400)
+        const bad = invalidIPEntry(x.domains || [])
+        if (bad) return json({ ok: false, msg: `「${bad}」不是有效的 IP 地址或网段` }, 400)
+      }
       const clean = b.policies.map(x => ({
         id: String(x.id || randHex(4)).slice(0, 24),
         name: String(x.name || '未命名').slice(0, 24),
@@ -2355,10 +2423,11 @@ async function apiRoute(req, url, event) {
           ? [...new Set(x.target.map(String).filter(Boolean))].slice(0, 20)
           : String(x.target || 'all'),
         strict: !!x.strict,
+        rejectMissing: !!x.rejectMissing,
         enabled: x.enabled !== false,
         presets: (x.presets || []).filter(k => typeof k === 'string').slice(0, 40),
-        // 一行填了好几个（`a.com, b.com`）、写成 `*.x.com`、粘了整条网址的，都在这里拆开洗干净
-        domains: [...new Set((x.domains || []).flatMap(splitDomains))].slice(0, 2000),
+        // 域名和 IP 可混填；单 IP 自动转换成 /32 或 /128，网段保留。
+        domains: [...new Set((x.domains || []).flatMap(splitPolicyItems))].slice(0, 2000),
         keywords: (x.keywords || []).map(String).filter(Boolean).slice(0, 100),
         processes: (x.processes || []).map(String).filter(Boolean).slice(0, 100)
       }))
@@ -2606,7 +2675,7 @@ async function apiRoute(req, url, event) {
     const { link } = await req.json().catch(() => ({}))
     if (!String(link || '').trim()) return json({ ok: false, msg: '请先粘贴链接' }, 400)
     const r = shareToOwn(link)
-    if (!r) return json({ ok: false, msg: '认不出这条链接 —— 需要 vless:// 或 hysteria2:// 开头的完整分享链接' }, 400)
+    if (!r) return json({ ok: false, msg: '认不出这条链接 —— 需要 vless://、hysteria2:// 或 anytls:// 开头的完整分享链接' }, 400)
     if (r.err) return json({ ok: false, msg: r.err }, 400)
     return json({ ok: true, node: r.node })
   }
@@ -2626,7 +2695,7 @@ async function apiRoute(req, url, event) {
         const key = String(k).replace(/[^\w-]/g, '').slice(0, 24)
         if (!key) return json({ ok: false, msg: '节点标识只能是字母数字和连字符' }, 400)
         const name = String(v.name || '').trim().slice(0, 32)
-        const type = v.type === 'hysteria2' ? 'hysteria2' : 'vless'
+        const type = v.type === 'hysteria2' || v.type === 'anytls' ? v.type : 'vless'
         if (!name) return json({ ok: false, msg: '节点名称不能为空' }, 400)
         if (!v.s || !v.p || !v.u) return json({ ok: false, msg: `「${name}」缺少服务器/端口/密钥` }, 400)
         const n = { name, type, s: String(v.s).trim(), p: parseInt(v.p, 10) || 443, u: String(v.u).trim(), sni: String(v.sni || '').trim() }
@@ -2646,6 +2715,9 @@ async function apiRoute(req, url, event) {
             if (!/^([0-9a-fA-F]{2}){0,8}$/.test(n.sid)) return json({ ok: false, msg: `「${name}」的 ShortId 格式不对：应是十六进制、位数为偶数、最多 16 位` }, 400)
             n.flow = net === 'tcp' ? (v.flow || 'xtls-rprx-vision') : ''
           }
+        } else if (type === 'anytls') {
+          // 只认真正的 true：表单里的 '0'、'false' 字符串都当作校验证书
+          if (v.ins === true || v.ins === 'true' || v.ins === '1') n.ins = true
         } else {
           if (v.ports) n.ports = String(v.ports).trim()
           // 空就是不混淆。以前把空值兜底成 salamander，配上空密码，mihomo 直接拒绝整份配置
@@ -2799,7 +2871,10 @@ async function apiRoute(req, url, event) {
       }
       delete lib[b.key]
     } else {
-      const doms = [...new Set((b.domains || []).map(d => String(d).trim().toLowerCase()).filter(Boolean))]
+      if (b.domains !== undefined && !Array.isArray(b.domains)) return json({ ok: false, msg: '域名与 IP 必须是列表' }, 400)
+      const bad = invalidIPEntry(b.domains || [])
+      if (bad) return json({ ok: false, msg: `「${bad}」不是有效的 IP 地址或网段` }, 400)
+      const doms = [...new Set((b.domains || []).flatMap(splitPolicyItems))]
       lib[b.key] = { name: String(b.name || b.key).slice(0, 24), hint: String(b.hint || '').slice(0, 60), domains: doms.slice(0, 3000) }
     }
     await kvPut('lib', lib)
@@ -2834,24 +2909,25 @@ const ruleVal = x => { const s = String(x || '').trim(); return s && !/[,\x00-\x
 
 // 把策略的 target 解析成客户端里真实存在的组名 / 节点名。
 // 指向的地区若当前没有节点，退回 🚀 节点选择，避免产生悬空引用让客户端拒绝整份配置。
-function resolveTarget(t, liveKeys, own, chains) {
+function resolveTarget(t, liveKeys, own, chains, rejectMissing = false) {
+  const missing = rejectMissing ? 'REJECT' : '🚀 节点选择'
   if (t === 'direct') return 'DIRECT'
   if (t === 'reject') return 'REJECT'
   if (t === 'all') return '🚀 节点选择'
   if (String(t).startsWith('chain:')) {
     const c = (chains || []).find(x => x.id === String(t).slice(6))
-    return c ? c.name : '🚀 节点选择'      // 链被删了就回落，别留个悬空引用
+    return c ? c.name : missing
   }
   if (String(t).startsWith('own:')) {
     const n = (own || {})[String(t).slice(4)]
-    return n ? n.name : '🚀 节点选择'
+    return n ? n.name : missing
   }
   if (String(t).startsWith('region:')) {
     const k = String(t).slice(7)
     const r = REGIONS.find(x => x.key === k)
-    return (r && liveKeys.includes(k)) ? `${r.flag} ${r.cn}` : '🚀 节点选择'
+    return (r && liveKeys.includes(k)) ? `${r.flag} ${r.cn}` : missing
   }
-  return '🚀 节点选择'
+  return missing
 }
 
 // 策略的分流目标可以是一个或多个。历史数据是字符串，新数据是数组，两种都认。
@@ -2864,11 +2940,12 @@ function targetList(p) {
 // 解析成客户端里真实存在的名字，去重后保持选择顺序
 function resolveTargets(p, liveKeys, own, chains) {
   const out = []
+  const rejectMissing = !!(p.strict && p.rejectMissing)
   for (const t of targetList(p)) {
-    const r = resolveTarget(t, liveKeys, own, chains)
+    const r = resolveTarget(t, liveKeys, own, chains, rejectMissing)
     if (r && !out.includes(r)) out.push(r)
   }
-  return out.length ? out : ['🚀 节点选择']
+  return out.length ? out : [rejectMissing ? 'REJECT' : '🚀 节点选择']
 }
 
 // 策略组内的候选项。strict 只放选定的目标：目标全挂就断，不静默回落到别的地区。
@@ -2976,6 +3053,16 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
             : [`    network: xhttp`, `    xhttp-opts:`, `      path: /`, `      mode: auto`]))
       }
       L.push(`    udp: true`)
+    } else if (n.type === 'anytls') {
+      L.push(
+        `    type: anytls`,
+        `    server: ${Y(String(n.s))}`,
+        `    port: ${n.p}`,
+        `    password: ${Y(String(n.u))}`,
+        `    sni: ${Y(String(n.sni || n.s))}`,
+        `    client-fingerprint: chrome`,
+        `    skip-cert-verify: ${n.ins ? 'true' : 'false'}`,
+        `    udp: true`)
     } else {
       L.push(
         `    type: hysteria2`,
@@ -3042,6 +3129,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool) {
     policyDomains(p, lib).forEach(d => rs.push(`  - DOMAIN-SUFFIX,${d},${nm}`))
     ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rs.push(`  - DOMAIN-KEYWORD,${k},${nm}`))
     ;(p.processes || []).map(ruleVal).filter(Boolean).forEach(x => rs.push(`  - PROCESS-NAME,${x},${nm}`))
+    policyCIDRs(p, lib).forEach(cidr => rs.push(`  - ${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},${nm},no-resolve`))
     return rs.join('\n')
   }).filter(Boolean).join('\n')
 
@@ -3199,6 +3287,27 @@ function inCidr4(ip, cidr) {
   const mask = n === 0 ? 0 : (0xFFFFFFFF << (32 - n)) >>> 0
   return ((a & mask) >>> 0) === ((b & mask) >>> 0)
 }
+function ip6num(ip) {
+  const cidr = normalizeCIDR(ip)
+  if (!cidr || !cidr.includes(':')) return null
+  const host = cidr.split('/')[0]
+  const sides = host.split('::')
+  const left = sides[0] ? sides[0].split(':') : []
+  const right = sides.length > 1 && sides[1] ? sides[1].split(':') : []
+  const zeros = sides.length > 1 ? 8 - left.length - right.length : 0
+  const parts = [...left, ...Array(zeros).fill('0'), ...right]
+  if (parts.length !== 8) return null
+  return parts.reduce((n, part) => (n << 16n) | BigInt(parseInt(part, 16)), 0n)
+}
+function inCidr6(ip, cidr) {
+  const normalized = normalizeCIDR(cidr)
+  if (!normalized || !normalized.includes(':')) return false
+  const [base, bits] = normalized.split('/')
+  const a = ip6num(ip), b = ip6num(base)
+  if (a === null || b === null) return false
+  const shift = BigInt(128 - Number(bits))
+  return (a >> shift) === (b >> shift)
+}
 // 逐条走生成好的 Clash 规则，返回第一条命中的。
 // 进程名、GEOSITE、GEOIP 这里判断不了（要么看发起连接的程序，要么要客户端的地理库），
 // 排在命中项之前的这类规则一并列出来，免得用户以为结果是板上钉钉。
@@ -3219,7 +3328,7 @@ function matchRules(yamlText, input) {
     if (type === 'DOMAIN-SUFFIX') hit = isDomain && (host === val || host.endsWith('.' + val))
     else if (type === 'DOMAIN') hit = isDomain && host === val
     else if (type === 'DOMAIN-KEYWORD') hit = isDomain && host.includes(val.toLowerCase())   // mihomo 把关键词转小写再比
-    else if (type === 'IP-CIDR') hit = v4 ? inCidr4(host, val) : v6 && val.toLowerCase() === host + '/128'
+    else if (type === 'IP-CIDR' || type === 'IP-CIDR6') hit = v4 ? inCidr4(host, val) : v6 && inCidr6(host, val)
     else if (type === 'MATCH') hit = true
     else { unsure.push({ index: i, rule: rules[i], type }); continue }
     if (hit) return { q: host, kind: isDomain ? 'domain' : 'ip', index: i, total: rules.length, rule: rules[i], type, value: type === 'MATCH' ? '' : val, target, unsure }
@@ -3232,7 +3341,8 @@ async function ruleSource(m, prof) {
   if (!m.type || m.type === 'MATCH') return { kind: 'match' }
   const set = await loadSettings()
   const v = String(m.value || '').toLowerCase()
-  if (m.type === 'IP-CIDR') return { kind: (set.directIPs || []).some(ip => v === ip + '/32') ? 'directIP' : 'builtin' }
+  if ((m.type === 'IP-CIDR' || m.type === 'IP-CIDR6') && m.target === 'DIRECT')
+    return { kind: (set.directIPs || []).some(ip => v === ip + '/32') ? 'directIP' : 'builtin' }
   if (m.target === 'DIRECT' && v === set.domain) return { kind: 'self' }
   if (m.target === 'DIRECT' && (set.directDomains || []).includes(v)) return { kind: 'direct' }
   if (m.target === '🚀 节点选择' && (set.proxyDomains || []).includes(v)) return { kind: 'proxy' }
@@ -3240,6 +3350,7 @@ async function ruleSource(m, prof) {
   const act = profilePolicies(prof, pols).filter(p => p.enabled !== false)
   const p = act.find(x => x.name === m.target || ruleName(x.name) === m.target)
   if (!p) return { kind: 'builtin' }
+  if (m.type === 'IP-CIDR' || m.type === 'IP-CIDR6') return { kind: 'policy', policy: p.name, ip: true }
   if (m.type === 'DOMAIN-KEYWORD') return { kind: 'policy', policy: p.name, keyword: true }
   if (m.type === 'PROCESS-NAME') return { kind: 'policy', policy: p.name, process: true }
   const sets = (p.presets || []).filter(k => ((lib[k] || {}).domains || []).some(d => cleanDomain(d) === v || String(d).toLowerCase() === v)).map(k => (lib[k] || {}).name || k)
@@ -3432,6 +3543,9 @@ function ownToSB(n) {
     if (flow) o.flow = flow
     return o
   }
+  if (n.type === 'anytls') {
+    return { type: 'anytls', tag: n.name, server: n.s, server_port: n.p, password: n.u, tls: { enabled: true, server_name: n.sni || n.s, insecure: !!n.ins, utls: { enabled: true, fingerprint: 'chrome' } } }
+  }
   const o = { type: 'hysteria2', tag: n.name, server: n.s, server_port: n.p, password: n.u, tls: { enabled: true, server_name: n.sni, insecure: true } }
   if (n.obfs && n.opwd) {
     if (n.obfs !== 'salamander') return null
@@ -3483,7 +3597,7 @@ function genSB(up, policies, lib, own, st, chains, pool) {
   up = conv.map(x => x.n)
   const upOut = conv.map(x => x.o)
   // 自有节点同理（xhttp 在 sing-box 里没有对应传输）。之后解析策略目标、DNS 出口都只看转出来的，
-  // 被剔除的节点在 strict 策略里照旧回落到「🚀 节点选择」，不留悬空引用
+  // 被剔除的节点按策略的目标缺失设置回落或拒绝，不留悬空引用。
   const ownOut = [], ownKept = {}
   for (const [k, n] of Object.entries(own || {})) { const o = ownToSB(n); if (o) { ownOut.push(o); ownKept[k] = n } }
   const ownN = Object.values(ownKept).map(n => n.name)
@@ -3537,13 +3651,20 @@ function genSB(up, policies, lib, own, st, chains, pool) {
   const forced = dl(SET.proxyDomains)
   const direct = [...(SELF ? [SELF] : []), ...dl(SET.directDomains)].filter(d => !forced.includes(d))
   const directIPs = (SET.directIPs || []).filter(ip => /^(\d{1,3}\.){3}\d{1,3}$/.test(String(ip)))
+  const policyIPs = [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
   const rules = [
     // 入站上的 sniff 在 1.13 起报错。嗅探与 DNS 劫持都改成规则动作，必须排在最前：
     // 后面的域名规则要靠嗅探拿到域名，hijack-dns 要靠嗅探认出 DNS 流量
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
-    // tun 接管了整台设备，本机与局域网地址必须直连（Clash 那边的 127.0.0.1 / ::1 直连同理）
-    { ip_is_private: true, outbound: 'direct-out' }
+    // 没有 IP 策略时保留原有私网直连行为；显式指定的 IP 排除出这条兜底，
+    // 让后面的策略按原有顺序处理，同时始终保留本机回环直连。
+    ...(policyIPs.length ? [
+      { ip_cidr: ['127.0.0.1/32', '::1/128'], outbound: 'direct-out' },
+      { type: 'logical', mode: 'and', rules: [
+        { ip_is_private: true }, { ip_cidr: policyIPs, invert: true }
+      ], outbound: 'direct-out' }
+    ] : [{ ip_is_private: true, outbound: 'direct-out' }])
   ]
   // 与 Clash 那边一致：强制代理排在所有直连规则之前
   if (forced.length) rules.push({ domain_suffix: forced, outbound: '🚀 节点选择' })
@@ -3556,6 +3677,8 @@ function genSB(up, policies, lib, own, st, chains, pool) {
     if (kw.length) rules.push({ domain_keyword: kw, outbound: p.name })
     const ps = (p.processes || []).map(x => String(x).trim()).filter(Boolean)
     if (ps.length) rules.push({ process_name: ps, outbound: p.name })
+    const ips = policyCIDRs(p, lib)
+    if (ips.length) rules.push({ ip_cidr: ips, outbound: p.name })
   })
   // geoip / geosite 数据库在 1.12 移除，换成官方远程规则集
   rules.push({ rule_set: ['geosite-cn', 'geoip-cn'], outbound: 'direct-out' })
@@ -3671,6 +3794,15 @@ function ownToSR(n) {
       n.ports ? srParam('mport', n.ports) : null
     ]
     return srLine(n.name, 'hysteria2', n.s, n.p, params)
+  }
+  if (n.type === 'anytls') {
+    if (!n.u || !n.s || !n.p) return null
+    return srLine(n.name, 'anytls', n.s, n.p, [
+      srParam('password', n.u),
+      srParam('sni', n.sni || n.s),
+      n.ins ? 'insecure=true' : null,
+      'udp=true'
+    ])
   }
   return null
 }
@@ -3847,6 +3979,7 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool) {
   for (const p of act) {
     const name = srName(p.name)
     policyDomains(p, lib).forEach(d => rules.push(`DOMAIN-SUFFIX,${d},${name}`))
+    policyCIDRs(p, lib).forEach(cidr => rules.push(`${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},${name},no-resolve`))
     // 规则按逗号切字段，带逗号的关键词会让整条规则错位
     ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rules.push(`DOMAIN-KEYWORD,${k},${name}`))
     // iOS 没有进程名匹配，不写 PROCESS-NAME
@@ -3912,6 +4045,12 @@ function shareLink(n) {
         else { qs.set('type', 'xhttp'); qs.set('path', '/'); qs.set('mode', 'auto') }
       }
       return `vless://${encodeURIComponent(o.u)}@${hostPart(o.s)}:${o.p}?${qs}#${tag}`
+    }
+    if (o.type === 'anytls') {
+      // 与 parseShareLine 互逆：sni 与 insecure 两个参数
+      const qs = new URLSearchParams({ sni: o.sni || o.s })
+      if (o.ins) qs.set('insecure', '1')
+      return `anytls://${encodeURIComponent(o.u)}@${hostPart(o.s)}:${o.p}?${qs}#${tag}`
     }
     const qs = new URLSearchParams({ sni: o.sni || '', insecure: '1' })
     if (o.obfs && o.opwd) { qs.set('obfs', o.obfs); qs.set('obfs-password', o.opwd) }
@@ -4805,10 +4944,12 @@ function selLabel(opts, picked, multi){
   if (names.length === 1) return names[0] + '（已选 1 项）'
   return names.length === 2 ? names.join('、') : \`\${names[0]} 等 \${names.length} 项\`
 }
-// 读取当前值：单选得字符串，多选得数组
+// 读取当前值：单选得字符串，多选得数组。
+// 多选勾完不收起，面板此时被 openSel 挪到了 body 上；只在 sel 里找会漏掉勾选项，
+// 没收起就点保存会把目标存成空数组。所以从面板本身找，展开、收起都一样
 function selValue(sel){
   if (!sel.classList.contains('multi')) return sel.dataset.v
-  return [...sel.querySelectorAll('.selo.on')].map(o => o.dataset.v)
+  return [...(sel._pop || sel).querySelectorAll('.selo.on')].map(o => o.dataset.v)
 }
 function bindSelect(root){
   root.querySelectorAll('.sel').forEach(sel => {
@@ -5354,7 +5495,7 @@ function viewNode(){
   return h + '<div class="foot anim" style="animation-delay:.14s">节点每小时自动刷新，上游故障时沿用缓存</div>'
 }
 
-const protoName = n => n.type === 'vless' ? (n.net === 'ws' ? 'VLESS WS' : n.net === 'xhttp' ? 'VLESS XHTTP' : 'VLESS Reality') : 'Hysteria2'
+const protoName = n => n.type === 'vless' ? (n.net === 'ws' ? 'VLESS WS' : n.net === 'xhttp' ? 'VLESS XHTTP' : 'VLESS Reality') : n.type === 'anytls' ? 'AnyTLS' : 'Hysteria2'
 function ownCardInner(){
   const ow = (OWN && OWN.own) || {}
   let h = \`<div class="ttl">自有节点<span class="sub">自建服务器</span><span class="sp">
@@ -5370,7 +5511,7 @@ function ownCardInner(){
       <button class="ib" data-tip="复制分享链接" aria-label="复制分享链接" onclick="copyOwnLink(\${jsq(k)},this)">\${icon('link')}</button>
       <button class="ib" data-tip="编辑" aria-label="编辑" onclick="editOwn(\${jsq(k)})">\${icon('edit')}</button>
       <button class="ib dl" data-tip="删除" aria-label="删除" onclick="delOwn(\${jsq(k)})">\${icon('trash')}</button>
-    </div>\`).join('') || blankHTML('server', '还没有自有节点', '有自建的 VLESS Reality / Hysteria2 节点就加进来，没有可以跳过。')
+    </div>\`).join('') || blankHTML('server', '还没有自有节点', '有自建的 VLESS Reality / Hysteria2 / AnyTLS 节点就加进来，没有可以跳过。')
   return h + '</div>'
 }
 
@@ -5581,7 +5722,7 @@ function profCard(x, i, o, c){
       <button class="ib tl" data-tip="预览配置内容" aria-label="预览配置内容" onclick="previewSub(\${i})">\${icon('eye')}</button>
     </div>
     <div class="sum">\${sumOf(x.own,o.own,'自有节点')} · \${sumOf(x.ups,o.ups,'机场')} · \${sumOf(x.regions,regionOpts(o),'地区')} · \${Array.isArray(x.policies) ? \`<b>专属策略 \${x.policies.length} 条</b>\` : sumOf(x.pols,o.pols,'策略') + '（继承）'}</div>
-    \${lost.length ? \`<div class="seen warn">\${icon('warn','s')}<span>这份订阅不含\${lost.length > 1 ? '这些' : '这条'}严格策略指向的自建节点：\${lost.slice(0, 3).map(esc).join('、')}\${lost.length > 3 ? \` 等 \${lost.length} 条\` : ''} 会改走「🚀 节点选择」，出口变成机场节点</span></div>\` : ''}
+    \${lost.length ? \`<div class="seen warn">\${icon('warn','s')}<span>这份订阅不含\${lost.length > 1 ? '这些' : '这条'}严格策略指向的自建节点：\${lost.slice(0, 3).map(esc).join('、')}\${lost.length > 3 ? \` 等 \${lost.length} 条\` : ''}。目标缺失时会按策略设置拒绝连接或回落到「🚀 节点选择」</span></div>\` : ''}
     <div class="seen">\${icon('clock','s')}\${last
       ? \`<span>\${ago(last.at)}拉取 · \${esc(clientName(last.ua))}\${last.country ? ' · ' + flagOf(last.country) : ''}</span><button class="xs g" onclick="showHits(\${i})">\${hits.length} 个客户端</button>\`
       : '<span>还没有客户端拉取过</span>'}</div>
@@ -5624,8 +5765,7 @@ function viewPol(){
   if (!POL || !POL.ok) return errHTML(POL)
   const ps = POL.policies || []
   const pfs = POL.profiles || []
-  // 目标失效时 resolveTarget 会静默回退到「节点选择」，出口可能悄悄变成别的地区。
-  // 这种降级比直接报错更难察觉，必须在界面上点出来。
+  // 目标被删除时按策略设置拒绝或回落，须在界面上点出来。
   const known = new Set(targetOpts().map(t => t.v))
   const polTargets = p => Array.isArray(p.target) ? (p.target.length ? p.target : ['all']) : [p.target || 'all']
   const broken = ps.filter(p => p.enabled !== false && polTargets(p).some(t => !known.has(t)))
@@ -5651,8 +5791,7 @@ function viewPol(){
     }</div>
     <div class="desc" style="margin-top:0">顺序即匹配优先级：靠上的先命中，命中后不再往下匹配 —— 更具体的策略要放在更宽泛的前面。拖动左侧手柄调整。</div>
     \${broken.length ? \`<div class="alert" style="margin:-4px 0 13px">\${icon('warn','s')}
-      <span>\${broken.map(p => esc(p.name)).join('、')} 指向的节点已不存在，当前被降级为「🚀 节点选择」——
-      出口可能不是你预期的地区。请编辑这些策略重新指定目标。</span></div>\` : ''}
+      <span>\${broken.map(p => esc(p.name)).join('、')} 指向的节点已不存在。请检查策略：目标缺失时会拒绝连接或回落到「🚀 节点选择」。</span></div>\` : ''}
     <div id="pollist">\`
   h += ps.map((p, i) => \`<div class="pol \${p.enabled===false?'off':''}" draggable="true" data-i="\${i}">
       <span class="grip">\${icon('grip','s')}</span>
@@ -5661,8 +5800,8 @@ function viewPol(){
       <span class="arrow">→</span>
       <span class="tgts">\${polTargets(p).map(t => \`<span class="tgt \${p.strict?'strict':''} \${known.has(t)?'':'gone'}" \${
         known.has(t) ? (p.strict?'data-tip="严格模式：目标不可用即失败，不回落"':'')
-                     : 'data-tip="目标已不存在，实际走节点选择"'}>\${esc(tgtLabel(t))}</span>\`).join('')}</span>
-      <span class="meta">\${(p.presets||[]).length ? (p.presets||[]).map(k => esc((POL.lib[k]||{}).name || k)).join(' · ') + ' · ' : ''}\${polCount(p)} 条域名\${(p.keywords||[]).length?' · '+p.keywords.length+' 关键词':''}\${(p.processes||[]).length?' · '+p.processes.length+' 进程':''}</span>
+                     : (p.strict && p.rejectMissing ? 'data-tip="目标已不存在，连接会被拒绝"' : 'data-tip="目标已不存在，实际走节点选择"')}>\${esc(tgtLabel(t))}</span>\`).join('')}</span>
+      <span class="meta">\${(p.presets||[]).length ? (p.presets||[]).map(k => esc((POL.lib[k]||{}).name || k)).join(' · ') + ' · ' : ''}\${polCount(p)} 条域名或 IP\${(p.keywords||[]).length?' · '+p.keywords.length+' 关键词':''}\${(p.processes||[]).length?' · '+p.processes.length+' 进程':''}</span>
       <button class="sw" data-on="\${p.enabled===false?0:1}" data-tip="\${p.enabled===false?'启用':'停用'}" role="switch" aria-checked="\${p.enabled!==false}" aria-label="启用这条策略" onclick="togglePol(\${i})"><i></i></button>
       <button class="ib" data-tip="编辑" aria-label="编辑" onclick="editPol(\${i})">\${icon('edit')}</button>
       <button class="ib dl tl" data-tip="删除" aria-label="删除" onclick="delPol(\${i})">\${icon('trash')}</button>
@@ -6288,6 +6427,11 @@ window.resetPol = async () => {
   POL = null; PRF = null; toast('已恢复默认'); dash(true)
 }
 
+// 与 Worker 使用同一套校验，错误留在表单中，不先关闭弹窗丢失输入。
+const normalizeCIDR = ${normalizeCIDR.toString()}
+const looksIPEntry = ${looksIPEntry.toString()}
+const invalidIPEntry = ${invalidIPEntry.toString()}
+
 window.editPol = async (i) => {
   if (!POL || !POL.ok) return toast('策略还没加载出来，刷新页面后再试', true)
   const isNew = i === null
@@ -6302,12 +6446,16 @@ window.editPol = async (i) => {
       <div class="hint">选中的会按顺序放进该策略的节点组，客户端里可自行切换，第一个为默认。</div></div>
     <div class="fg"><label class="lb">严格模式</label>
       <div class="row"><button class="sw" id="ps" data-on="\${p.strict?1:0}" aria-label="严格模式"><i></i></button>
-        <span class="hint" style="margin:0">开启后组内只有目标本身，目标不可用即断流，不会静默回落到其它地区。AI 类建议开启。</span></div></div>
+        <span class="hint" style="margin:0">开启后组内只保留所选目标；目标仍在订阅中但无法连接时不会切换到其他出口。</span></div></div>
+    <div class="fg"><label class="lb">目标缺失时拒绝</label>
+      <div class="row"><button class="sw" id="prm" data-on="\${p.rejectMissing?1:0}" aria-label="目标缺失时拒绝"><i></i></button>
+        <span class="hint" style="margin:0">仅严格模式下生效。节点被订阅过滤或删除时，拒绝连接，避免回落到其他节点。</span></div></div>
     <div class="fg"><label class="lb">引用域名集</label>
       <div class="chips" id="pc">\${libs.map(([k,v]) =>
         \`<button type="button" class="chip \${(p.presets||[]).includes(k)?'on':''}" data-k="\${esc(k)}">\${esc(v.name||k)}<span class="n">\${(v.domains||[]).length}</span></button>\`).join('')}</div></div>
-    <div class="fg"><label class="lb" for="pd">额外域名<span class="opt">每行一个，按后缀匹配，子域名自动包含</span></label>
-      <textarea id="pd" placeholder="example.com">\${esc((p.domains||[]).join('\\n'))}</textarea></div>
+    <div class="fg"><label class="lb" for="pd">额外域名 / IP / 网段<span class="opt">每行一个</span></label>
+      <textarea id="pd" placeholder="example.com&#10;203.0.113.10&#10;198.51.100.0/24">\${esc((p.domains||[]).join('\\n'))}</textarea>
+      <div class="hint">域名按后缀匹配；IP 和网段按目标地址匹配，不会为此额外解析域名。单个 IP 自动转成 /32 或 /128。</div></div>
     <div class="fg"><label class="lb">关键词 / 进程名<span class="opt">逗号分隔</span></label>
       <div class="row"><input id="pk" value="\${esc((p.keywords||[]).join(', '))}" placeholder="关键词，如 binance">
         <input id="pp" value="\${esc((p.processes||[]).join(', '))}" placeholder="进程名，如 ChatGPT"></div>
@@ -6332,15 +6480,18 @@ window.editPol = async (i) => {
       id: pid,
       name, target: selValue(b.querySelector('#pt')),
       strict: b.querySelector('#ps').dataset.on === '1',
+      rejectMissing: b.querySelector('#prm').dataset.on === '1',
       enabled: p.enabled !== false,
       presets: [...b.querySelectorAll('#pc .chip.on')].map(c => c.dataset.k),
       domains: b.querySelector('#pd').value.split('\\n').map(x => x.trim()).filter(Boolean),
       keywords: b.querySelector('#pk').value.split(/[,，]/).map(x => x.trim()).filter(Boolean),
       processes: b.querySelector('#pp').value.split(/[,，]/).map(x => x.trim()).filter(Boolean)
     }
+    const badIP = invalidIPEntry(np.domains)
+    if (badIP) return { msg:'「' + badIP + '」不是有效的 IP 地址或网段', field:'pd' }
     // 一条什么都不匹配的策略只会生成一个永远用不上的空分组
     if (!np.presets.length && !np.domains.length && !np.keywords.length && !np.processes.length)
-      return { msg:'至少要有一条匹配规则：勾选域名集，或填额外域名 / 关键词 / 进程名', field:'pd' }
+      return { msg:'至少要有一条匹配规则：勾选域名集，或填域名 / IP / 关键词 / 进程名', field:'pd' }
     b.__np = np
     return null
   }})
@@ -6378,7 +6529,7 @@ function matchHTML(r){
     \`<span class="tgt \${k ? '' : 'first'}">\${esc(m)}\${k ? '' : '（默认）'}</span>\`).join('')}\${ms.length > 10 ? \`<span class="hint" style="margin:0">等 \${ms.length} 个</span>\` : ''}</div>\`
   const notes = []
   const src = r.src || {}
-  if (src.kind === 'policy') notes.push(\`来自策略「\${esc(src.policy)}」\${src.sets && src.sets.length ? '引用的域名集 <b>' + src.sets.map(esc).join('、') + '</b>' : src.keyword ? '的关键词（不分大小写，包含即命中）' : src.process ? '的进程名' : '的额外域名'}。\`)
+  if (src.kind === 'policy') notes.push(\`来自策略「\${esc(src.policy)}」\${src.ip ? '的 IP 地址或网段' : src.sets && src.sets.length ? '引用的域名集 <b>' + src.sets.map(esc).join('、') + '</b>' : src.keyword ? '的关键词（不分大小写，包含即命中）' : src.process ? '的进程名' : '的额外域名'}。\`)
   if (src.kind === 'direct') notes.push('来自「设置 → 站点 → 直连域名」。')
   if (src.kind === 'directIP') notes.push('来自「设置 → 站点 → 直连 IP」。')
   if (src.kind === 'proxy') notes.push('来自「设置 → 站点 → 强制代理」，它排在所有直连规则之前。')
@@ -6407,13 +6558,15 @@ window.editLib = async (key) => {
   const html = \`
     <div class="fg"><label class="lb" for="ln">集合名称</label><input id="ln" value="\${esc(v.name||'')}" placeholder="如 流媒体" maxlength="24"></div>
     <div class="fg"><label class="lb" for="lh">说明<span class="opt">可留空</span></label><input id="lh" value="\${esc(v.hint||'')}" placeholder="写给自己看的备注" maxlength="60"></div>
-    <div class="fg"><label class="lb" for="ld">域名<span class="opt">每行一个，保存时自动去重、转小写</span></label>
+    <div class="fg"><label class="lb" for="ld">域名 / IP / 网段<span class="opt">每行一个，保存时自动去重、转小写</span></label>
       <textarea id="ld" style="min-height:180px">\${esc((v.domains||[]).join('\\n'))}</textarea>
-      <div class="hint">按后缀匹配：写 <code>google.com</code> 就包含了 <code>mail.google.com</code>，不用写 <code>*.</code>。\${refs.length ? \`<br>改动会同步到引用它的 \${refs.length} 条策略：\${esc(refs.slice(0, 5).join('、'))}\${refs.length > 5 ? ' 等' : ''}。\` : ''}</div></div>\`
+      <div class="hint">域名按后缀匹配；也可填单个 IP 或网段。IP 规则不主动解析域名。\${refs.length ? \`<br>改动会同步到引用它的 \${refs.length} 条策略：\${esc(refs.slice(0, 5).join('、'))}\${refs.length > 5 ? ' 等' : ''}。\` : ''}</div></div>\`
   const box = await modal({ title: isNew ? '新建域名集' : '编辑域名集', html, ok:'保存', wide:true, onSubmit: async b => {
     const name = b.querySelector('#ln').value.trim()
     if (!name) return { msg:'请填写域名集名称', field:'ln' }
     const doms = b.querySelector('#ld').value.split('\\n').map(x => x.trim()).filter(Boolean)
+    const badIP = invalidIPEntry(doms)
+    if (badIP) return { msg:'「' + badIP + '」不是有效的 IP 地址或网段', field:'ld' }
     if (!doms.length) return { msg:'至少填一个域名 —— 空域名集不会产生任何规则', field:'ld' }
     let k2 = key
     if (!k2) {
@@ -6486,16 +6639,16 @@ window.editSettings = async () => {
 window.editOwn = async (key) => {
   const isNew = key === null
   const ow = (OWN && OWN.own) || {}
-  const n = isNew ? { name:'', type:'vless', s:'', p:443, u:'', sni:'', net:'tcp', flow:'xtls-rprx-vision', pk:'', sid:'', path:'/', host:'', obfs:'salamander', opwd:'', ports:'' } : JSON.parse(JSON.stringify(ow[key]))
+  const n = isNew ? { name:'', type:'vless', s:'', p:443, u:'', sni:'', net:'tcp', flow:'xtls-rprx-vision', pk:'', sid:'', path:'/', host:'', obfs:'salamander', opwd:'', ports:'', ins:false } : JSON.parse(JSON.stringify(ow[key]))
   const html = \`
     \${isNew ? \`<div class="fg"><label class="lb" for="oimp">从分享链接导入<span class="opt">可选</span></label>
-      <div class="row"><input id="oimp" class="mono" placeholder="vless://… 或 hysteria2://…" spellcheck="false" autocomplete="off">
+      <div class="row"><input id="oimp" class="mono" placeholder="vless://…、hysteria2://… 或 anytls://…" spellcheck="false" autocomplete="off">
         <button type="button" class="g" id="oimpb" style="white-space:nowrap">解析填充</button></div>
       <div class="hint">粘贴节点的分享链接，自动填好下面各项，核对无误就能直接保存。</div></div><hr class="fsep">\` : ''}
     <div class="fg"><label class="lb" for="on">节点名称</label><input id="on" value="\${esc(n.name)}" placeholder="如 美西-AI-Vision" maxlength="32">
       <div class="hint">会作为节点名出现在客户端里，也是分流策略里选择它时看到的名字。</div></div>
     <div class="fg"><label class="lb">协议</label>
-      \${selectHTML('ot', [{v:'vless',label:'VLESS'},{v:'hysteria2',label:'Hysteria2'}], n.type)}</div>
+      \${selectHTML('ot', [{v:'vless',label:'VLESS'},{v:'hysteria2',label:'Hysteria2'},{v:'anytls',label:'AnyTLS'}], n.type)}</div>
     <div class="fg"><label class="lb" for="os">服务器 / 端口</label>
       <div class="row"><input id="os" class="mono" value="\${esc(n.s)}" placeholder="cloud.example.com" spellcheck="false">
         <input id="op" class="mono" value="\${esc(String(n.p||443))}" placeholder="443" inputmode="numeric" style="max-width:110px"></div></div>
@@ -6517,6 +6670,11 @@ window.editOwn = async (key) => {
         <div class="row"><input id="oobfs" class="mono" value="\${esc(n.obfs||'salamander')}" placeholder="salamander" style="max-width:150px">
           <input id="oopwd" class="mono" value="\${esc(n.opwd||'')}" placeholder="obfs 密码" autocomplete="off"></div></div>
     </div>
+    <div id="fa" hidden>
+      <div class="fg"><label class="lb">证书</label>
+        \${selectHTML('oins', [{v:'0',label:'校验证书（正规证书，推荐）'},{v:'1',label:'跳过校验（只有自签证书才需要）'}], n.ins ? '1' : '0')}
+        <div class="hint">SNI 留空时用服务器地址。</div></div>
+    </div>
     \${isNew ? '' : \`<div class="fg"><label class="lb">节点标识<span class="opt">自动生成，不可改</span></label>
       <input class="mono" value="\${esc(key || '')}" disabled>
       <div class="hint">分流策略在内部通过它指向这个节点，所以建好之后不能再变。</div></div>\`}\`
@@ -6528,6 +6686,7 @@ window.editOwn = async (key) => {
       const ws = b.querySelector('#onet').dataset.v === 'ws'
       b.querySelector('#fv').hidden = t !== 'vless'
       b.querySelector('#fh').hidden = t !== 'hysteria2'
+      b.querySelector('#fa').hidden = t !== 'anytls'
       b.querySelector('#fr').hidden = ws
       b.querySelector('#fw').hidden = !ws
       b.querySelector('#ulb').textContent = t === 'vless' ? 'UUID' : '密码'
@@ -6565,6 +6724,10 @@ window.editOwn = async (key) => {
           put('opk', n2.pk); put('osid', n2.sid); put('opath', n2.path); put('ohost', n2.host)
           const no = b.querySelector('#onet .selo[data-v="' + (n2.net || 'tcp') + '"]')
           if (no && b.querySelector('#onet').dataset.v !== (n2.net || 'tcp')) no.click()
+        } else if (n2.type === 'anytls') {
+          const iv = n2.ins ? '1' : '0'
+          const io = b.querySelector('#oins .selo[data-v="' + iv + '"]')
+          if (io && b.querySelector('#oins').dataset.v !== iv) io.click()
         } else {
           put('oports', n2.ports); put('oobfs', n2.obfs || 'salamander'); put('oopwd', n2.opwd)
         }
@@ -6607,6 +6770,8 @@ window.editOwn = async (key) => {
       np.pk = val('opk'); np.sid = val('osid')
       np.net = selValue(b.querySelector('#onet'))
       np.flow = np.net === 'tcp' ? 'xtls-rprx-vision' : ''
+    } else if (t === 'anytls') {
+      np.ins = selValue(b.querySelector('#oins')) === '1'
     } else {
       np.ports = val('oports'); np.obfs = val('oobfs'); np.opwd = val('oopwd')
     }

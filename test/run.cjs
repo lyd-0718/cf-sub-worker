@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk}')
+  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -1837,9 +1837,9 @@ sec('45. 自有节点：分享链接快捷添加')
   const noPk = S('vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=reality&type=tcp#x')
   ok(noPk && /没有 Reality 公钥/.test(noPk.node.warn || ''), '缺公钥时给出提示')
 
-  // 自有节点只支持这两种协议，其它要说明白而不是静默失败
+  // 自有节点支持三种协议，其它要说明白而不是静默失败
   const tj = S('trojan://pwd@a.example.com:443#T')
-  ok(tj && /只支持 VLESS Reality 与 Hysteria2/.test(tj.err || ''), '不支持的协议给出明确说明')
+  ok(tj && /只支持 VLESS、Hysteria2 与 AnyTLS/.test(tj.err || ''), '不支持的协议给出明确说明')
   ok(S('随便一段文字') === null && S('') === null, '非链接返回 null')
 
   const ui = T.adminHTML(true, true)
@@ -3313,6 +3313,110 @@ sec('84. 订阅解析：proxies 前面的 providers 段')
   const pre = T.splitFeed(['rules:', '  - DOMAIN-SUFFIX,x.example.com,DIRECT', '  - {name: TRAP, type: ss, server: b.example.com, port: 443, cipher: aes-128-gcm, password: x}',
     'proxies:', '  - {name: P2, type: ss, server: c.example.com, port: 443, cipher: aes-128-gcm, password: x}'].join('\n'))
   ok(pre.nodes.length === 1 && pre.nodes[0]._name === 'P2', 'rules 排在 proxies 前面时整段跳过，不当节点')
+}
+
+sec('85. 同一策略和域名集包含 IP 地址或网段')
+{
+  const sampleLib = { collection: { name: '共享集合', domains: [
+    'library.example.com', '203.0.113.17', '10.42.0.0/16', '2001:db8:1234::/48'
+  ] } }
+  const samplePolicies = [
+    { id: 'private', name: '公司', target: 'own:usV2', strict: true, enabled: true,
+      presets: ['collection'], domains: ['app.example.com', '198.51.100.7', '198.51.100.0/24', '2001:db8:abcd::1'], keywords: [], processes: [] },
+    { id: 'other', name: '其他', target: 'direct', strict: true, enabled: true,
+      presets: [], domains: ['198.51.100.0/24'], keywords: [], processes: [] },
+    { id: 'off', name: '禁用', target: 'all', strict: true, enabled: false,
+      presets: [], domains: ['192.0.2.7'], keywords: [], processes: [] }
+  ]
+  const cy = T.genClash(false, [], samplePolicies, sampleLib, OWN, SET)
+  const clash = yaml.load(cy)
+  const index = r => clash.rules.indexOf(r)
+  ok(clash.rules.includes('DOMAIN-SUFFIX,app.example.com,公司') && clash.rules.includes('DOMAIN-SUFFIX,library.example.com,公司'), '域名仍按原策略及集合匹配')
+  ok(clash.rules.includes('IP-CIDR,198.51.100.7/32,公司,no-resolve') && clash.rules.includes('IP-CIDR,10.42.0.0/16,公司,no-resolve'), 'Clash 生成单个 IPv4 与内网网段')
+  ok(clash.rules.includes('IP-CIDR,203.0.113.17/32,公司,no-resolve') && clash.rules.includes('IP-CIDR6,2001:db8:1234::/48,公司,no-resolve'), '引用的集合中的 IP 同样生成规则')
+  ok(clash.rules.includes('IP-CIDR6,2001:db8:abcd::1/128,公司,no-resolve'), '单个 IPv6 生成 /128')
+  ok(index('IP-CIDR,198.51.100.0/24,公司,no-resolve') < index('IP-CIDR,198.51.100.0/24,其他,no-resolve'), '策略的先后顺序决定重叠 IP 规则的优先级')
+  ok(!clash.rules.some(r => r.includes('192.0.2.7/32')), '禁用策略不产生 IP 规则')
+  ok(T.matchRules(cy, '198.51.100.7').target === '公司' && T.matchRules(cy, '10.42.9.3').target === '公司', '规则测试能判断 IPv4 地址及网段')
+  ok(T.matchRules(cy, '2001:db8:1234::7').target === '公司' && T.matchRules(cy, '[2001:db8:abcd::1]:443').target === '公司', '规则测试支持压缩 IPv6 地址和网段')
+  ok(T.inCidr6('2001:db8:1234::5', '2001:db8:1234::/48') && !T.inCidr6('2001:db8:1235::5', '2001:db8:1234::/48'), 'IPv6 CIDR 匹配与不匹配')
+  ok(T.inCidr6('::ffff:192.0.2.1', '::ffff:192.0.2.0/120'), 'IPv4-mapped IPv6 网段可判断')
+  ok(clashRefs(clash).length === 0, 'IP 策略的目标没有悬空引用')
+  const directFirst = T.genClash(false, [], [{ ...samplePolicies[0], domains: ['203.0.113.10'], presets: [] }], sampleLib, OWN, SET)
+  ok(T.matchRules(directFirst, '203.0.113.10').target === 'DIRECT', '站点设置的既有直连 IP 优先于策略 IP')
+
+  const sb = JSON.parse(T.genSB([], samplePolicies, sampleLib, OWN, SET))
+  const iprule = sb.route.rules.find(r => r.outbound === '公司' && r.ip_cidr)
+  const privateGuard = sb.route.rules.find(r => r.type === 'logical' && r.outbound === 'direct-out')
+  ok(iprule && iprule.ip_cidr.includes('10.42.0.0/16') && iprule.ip_cidr.includes('2001:db8:1234::/48'), 'sing-box 输出策略 IP 规则')
+  ok(privateGuard && privateGuard.rules.some(r => r.invert === true && r.ip_cidr.includes('10.42.0.0/16')), 'sing-box 私网直连规则排除用户显式指定的网段')
+  ok(sb.route.rules.some(r => r.outbound === 'direct-out' && (r.ip_cidr || []).includes('127.0.0.1/32')), '显式 IP 策略存在时仍保护回环直连')
+  ok(sbOk('sing-box 输出结构有效', JSON.stringify(sb)).length === 0, 'sing-box IPv4 / IPv6 规则通过项目校验')
+  const sbOld = JSON.parse(T.genSB([], [{ ...samplePolicies[0], presets: [], domains: ['app.example.com'] }], sampleLib, OWN, SET))
+  ok(sbOld.route.rules.some(r => r.ip_is_private === true && r.outbound === 'direct-out'), '没有 IP 策略时保持原私网直连规则')
+  const sbDirectFirst = JSON.parse(T.genSB([], [{ ...samplePolicies[0], domains: ['203.0.113.10'], presets: [] }], sampleLib, OWN, SET))
+  ok(sbDirectFirst.route.rules.findIndex(r => r.outbound === 'direct-out' && (r.ip_cidr || []).includes('203.0.113.10/32')) <
+    sbDirectFirst.route.rules.findIndex(r => r.outbound === '公司' && (r.ip_cidr || []).includes('203.0.113.10/32')), 'sing-box 的既有直连 IP 同样优先于策略')
+  const sr = T.genSR(false, [], samplePolicies, sampleLib, OWN, SET)
+  ok(sr.includes('IP-CIDR,198.51.100.7/32,公司,no-resolve') && sr.includes('IP-CIDR6,2001:db8:1234::/48,公司,no-resolve'), 'Shadowrocket 输出 IP 规则')
+  ok(sr.includes('tun-excluded-routes = 10.0.0.0/8,'), 'Shadowrocket 的既有 TUN 排除路由保持原样')
+  ok(T.normalizeCIDR('198.51.100.7') === '198.51.100.7/32' && T.normalizeCIDR('2001:DB8::1') === '2001:db8::1/128', '单个地址规范化')
+  ok(['198.51.100.256', '198.51.100.0/33', '198.51.100.7:443', '2001:db8::/129', ':::', 'fe80::1%en0'].every(x => !T.normalizeCIDR(x)), '非法地址、前缀、端口及 IPv6 zone 被拒绝')
+
+  const restore = keep70(['policies', 'lib', 'profiles'])
+  const save = await apiCall('/api/policies', { policies: [{ name: 'Mixed', target: 'all', domains: ['a.example.com', '198.51.100.7', '2001:db8::/32'] }] })
+  ok(save.status === 200 && JSON.stringify(save.body.policies[0].domains) === '["a.example.com","198.51.100.7/32","2001:db8::/32"]', '策略 API 能保存域名和 IP 混合输入')
+  const before = KV.policies
+  const bad = await apiCall('/api/policies', { policies: [{ name: 'Bad', domains: ['198.51.100.300'] }] })
+  ok(bad.status === 400 && KV.policies === before, '非法 IP 不保存，也不覆盖已有策略')
+  const lib = await apiCall('/api/lib', { key: 'sample85', name: 'Mixed set', domains: ['x.example.com', '198.51.100.7', '2001:db8::/32'] })
+  ok(lib.status === 200 && lib.body.lib.sample85.domains.includes('198.51.100.7/32'), '域名集 API 能保存混合输入')
+  const badLib = await apiCall('/api/lib', { key: 'sample85', name: 'Mixed set', domains: ['2001:db8::/129'] })
+  ok(badLib.status === 400 && JSON.parse(KV.lib).sample85.domains.includes('198.51.100.7/32'), '无效 IPv6 网段不会覆盖已有集合')
+  restore()
+}
+
+sec('86. 保留线上已有的 AnyTLS 自有节点功能')
+{
+  const link = 'anytls://test-pass-86@node.example.com:8443?peer=peer.example.com&insecure=0#Company'
+  const parsed = T.shareToOwn(link)
+  ok(parsed && parsed.node.type === 'anytls' && parsed.node.s === 'node.example.com' && parsed.node.sni === 'peer.example.com', 'AnyTLS 分享链接可导入，兼容 peer 参数')
+  ok(parsed && parsed.node.u === 'test-pass-86' && parsed.node.ins === false, '默认校验证书并保留密码')
+  const own = { a: { ...parsed.node, p: 8443 } }
+  const node = yaml.load(T.genClash(false, [], [], LIB, own, SET)).proxies.find(p => p.name === 'Company')
+  ok(node && node.type === 'anytls' && node['skip-cert-verify'] === false && node.sni === 'peer.example.com', 'Clash 输出 AnyTLS 且默认校验证书')
+  const sb = T.ownToSB(own.a)
+  ok(sb && sb.type === 'anytls' && sb.tls.insecure === false && sb.tls.server_name === 'peer.example.com', 'sing-box 输出 AnyTLS 且默认校验证书')
+  ok(T.genSR(false, [], [], LIB, own, SET).includes('Company = anytls,'), 'Shadowrocket 保留 AnyTLS 自有节点')
+  const roundtrip = T.shareToOwn(T.shareLink({ name: 'Company', own: true, o: own.a }))
+  ok(roundtrip && roundtrip.node.type === 'anytls' && roundtrip.node.u === 'test-pass-86' && roundtrip.node.sni === 'peer.example.com', '分享链接导出再导入保持连接参数')
+  const restore = keep70(['nodes', 'policies', 'profiles'])
+  KV.policies = JSON.stringify([{ id: 'safe', name: 'Safe', target: 'own:a', presets: [], domains: ['safe.example.com'] }])
+  delete KV.profiles
+  const saved = await apiCall('/api/own', { own })
+  ok(saved.status === 200 && saved.body.own.a.type === 'anytls' && !saved.body.own.a.ins, '节点 API 保存 AnyTLS 并默认校验证书')
+  restore()
+}
+
+sec('87. 严格策略可选择在目标缺失时拒绝')
+{
+  const p = { id: 'company', name: '公司', target: 'own:usV2', strict: true,
+    rejectMissing: true, enabled: true, presets: [], domains: ['10.42.1.2/32'], keywords: [], processes: [] }
+  const group = yaml.load(T.genClash(false, [], [p], LIB, {}, SET))['proxy-groups'].find(g => g.name === '公司')
+  ok(group && JSON.stringify(group.proxies) === '["REJECT"]', 'Clash 目标缺失时公司策略只含 REJECT')
+  const sb = JSON.parse(T.genSB([], [p], LIB, {}, SET))
+  const sbGroup = sb.outbounds.find(o => o.tag === '公司')
+  ok(sbGroup && JSON.stringify(sbGroup.outbounds) === '["block-out"]', 'sing-box 目标缺失时公司策略只含 block-out')
+  ok(sbOk('sing-box 拒绝缺失目标', JSON.stringify(sb)).length === 0, 'sing-box 拒绝缺失目标仍为有效配置')
+  ok(T.genSR(false, [], [p], LIB, {}, SET).includes('公司 = select, REJECT'), 'Shadowrocket 目标缺失时公司策略只含 REJECT')
+  ok(T.resolveTargets(p, [], OWN)[0] === OWN.usV2.name, '节点存在时仍指向原节点')
+  ok(T.resolveTargets({ ...p, rejectMissing: false }, [], {})[0] === '🚀 节点选择', '未启用新选项的旧严格策略保持原行为')
+  ok(T.resolveTargets({ ...p, strict: false }, [], {})[0] === '🚀 节点选择', '非严格策略保持原行为')
+  ok(T.resolveTargets({ ...p, target: [] }, [], {})[0] === 'REJECT', '严格策略没有可用目标时拒绝')
+  const restore = keep70(['policies'])
+  const saved = await apiCall('/api/policies', { policies: [p] })
+  ok(saved.status === 200 && saved.body.policies[0].rejectMissing === true, '策略 API 保存目标缺失时拒绝选项')
+  restore()
 }
 
 console.log(`\n${'='.repeat(46)}\n通过 ${pass} · 失败 ${fail}\n${'='.repeat(46)}`)
