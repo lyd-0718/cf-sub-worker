@@ -4096,6 +4096,10 @@ sec('96. /api/internal/* 内部同步接口、hits 迁移与 Phase 2 credScope �
     const ap = T.applyProfile(view, JSON.parse(KV.nodes), [], [])
     ok(ap.own.hk && ap.own.hk.u === 'user-std-pwd', 'credScope=anytls_std 替换为个人直出密码')
     ok(!ap.own.res, 'credScope=anytls_res 在 creds.res 为空时直接剔除节点，绝不回落到共享密码 shared-res')
+    // 托管模式下即使整条档案缺失 creds，也严禁回落到共享密码 n.u
+    const viewNoCreds = T.resolveProfileView({ id: 'mem_nc', name: '无密', token: 'n'.repeat(24), enabled: true, roleId: 'ai' }, JSON.parse(KV.roles))
+    const apNoCreds = T.applyProfile(viewNoCreds, JSON.parse(KV.nodes), [], [])
+    ok(!apNoCreds.own.hk && !apNoCreds.own.res, '托管模式下缺少 creds 时直接剔除带 credScope 的节点，绝不回落共享密码')
   } finally {
     delete global.SUB_SYNC_TOKEN
     delete global.MANAGED_PROFILES

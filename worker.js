@@ -878,11 +878,12 @@ function chainLandingWarn(kv) {
 function applyProfile(prof, own, up, globalPolicies) {
   const inList = (v, x) => v === 'all' || (Array.isArray(v) && v.includes(x))
   const creds = (prof && prof.creds && typeof prof.creds === 'object') ? prof.creds : null
+  const enforceScoped = !!creds || isManagedProfiles()
   const fOwn = {}
   for (const [k, n] of Object.entries(own)) {
     if (!inList(prof.own, k)) continue
-    if (creds && n && n.type === 'anytls' && (n.credScope === 'anytls_std' || n.credScope === 'anytls_res')) {
-      const pw = n.credScope === 'anytls_res' ? String(creds.res || '') : String(creds.std || '')
+    if (enforceScoped && n && n.type === 'anytls' && (n.credScope === 'anytls_std' || n.credScope === 'anytls_res')) {
+      const pw = creds ? (n.credScope === 'anytls_res' ? String(creds.res || '') : String(creds.std || '')) : ''
       if (!pw) continue
       fOwn[k] = { ...n, u: pw }
     } else {
