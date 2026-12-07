@@ -9,6 +9,17 @@ const hasKV = typeof CONF !== 'undefined'
 // 仅用于「首次设置管理密码」这一步；之后每份订阅的 token 都在管理端管理。
 const INIT_TOKEN = typeof SETUP_TOKEN !== 'undefined' ? SETUP_TOKEN : ''
 
+// 托管模式与内嵌集成绑定（通过 Cloudflare Worker Secrets / Vars 注入，运行时按需读取以兼容本地测试与演示沙箱）
+const isManagedProfiles = () => typeof MANAGED_PROFILES !== 'undefined' && String(MANAGED_PROFILES || '') === '1'
+const syncToken = () => typeof SUB_SYNC_TOKEN !== 'undefined' ? String(SUB_SYNC_TOKEN || '').trim() : ''
+const embedOrigin = () => {
+  if (typeof EMBED_ORIGIN === 'undefined') return ''
+  const raw = String(EMBED_ORIGIN || '').trim().replace(/\/+$/, '')
+  return /^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(raw) ? raw : ''
+}
+const isRestrictedNode = n => !!(n && (n.restricted === true || n.restricted === 'true' || n.restricted === '1'))
+const CRED_SCOPES = new Set(['', 'anytls_std', 'anytls_res'])
+
 // === 站点设置 ===
 // 全部存 KV，部署后在管理端「设置」里填，代码里不留任何实际站点信息。
 // DNS 归成三组，域名按组指派。直接摊开 mihomo 那一堆字段的话，
@@ -70,10 +81,11 @@ async function loadSettings() {
 // 自有节点默认为空，在管理端「节点」页添加。
 const DEFAULT_NODES = {}
 
-// DNS 查询走哪个出口：取第一个自有节点。自有节点全被删空时回退到节点选择组，
-// 避免生成一个指向不存在 outbound 的 detour 让 sing-box 拒绝启动。
+// DNS 查询走哪个出口：优先取第一个非受限自有节点（避免 DNS 查询误走家宽出口）。
+// 自有节点全被删空或全受限时回退到节点选择组，避免生成一个指向不存在 outbound 的 detour 让 sing-box 拒绝启动。
 function aiPrimary(own) {
-  const first = Object.values(own || {})[0]
+  const vals = Object.values(own || {})
+  const first = vals.find(n => !isRestrictedNode(n))
   return first ? first.name : '🚀 节点选择'
 }
 
@@ -624,15 +636,19 @@ async function loadPolicies() {
   return Array.isArray(ps) && ps.length ? ps : DEFAULT_POLICIES
 }
 
-// 每个域名集被哪些策略引用（全局 + 各订阅的专属策略）。
+// 每个域名集被哪些策略引用（全局 + 各订阅/各套餐模板的专属策略）。
 // 删集合前要查它，域名库页也靠它告诉用户「改这里会影响谁」。
-function libRefs(globals, profiles) {
+function libRefs(globals, profiles, roles) {
   const refs = {}
   const note = (k, who) => { const a = refs[k] || (refs[k] = []); if (!a.includes(who)) a.push(who) }
   for (const pol of globals || []) for (const k of pol.presets || []) note(k, pol.name)
   for (const pr of profiles || []) {
     if (!Array.isArray(pr.policies)) continue
     for (const pol of pr.policies) for (const k of pol.presets || []) note(k, `${pr.name}／${pol.name}`)
+  }
+  for (const rl of roles || []) {
+    if (!Array.isArray(rl.policies)) continue
+    for (const pol of rl.policies) for (const k of pol.presets || []) note(k, `套餐「${rl.name || rl.id}」／${pol.name}`)
   }
   return refs
 }
@@ -656,7 +672,38 @@ const DEFAULT_PROFILES = [{
 
 async function loadProfiles() {
   const ps = await kvGet('profiles', null)
+  // 托管模式下严禁回退到带 SETUP_TOKEN 的 DEFAULT_PROFILES，防止 KV 读抖动或空表放出全量订阅
+  if (isManagedProfiles()) return Array.isArray(ps) ? ps : []
   return Array.isArray(ps) && ps.length ? ps : DEFAULT_PROFILES
+}
+
+// ---------- 套餐模板（Roles）----------
+// 托管模式下由管理端维护节点/分流套餐，Prism 仅同步成员 → roleId 的映射。
+async function loadRoles() {
+  const rs = await kvGet('roles', null)
+  return Array.isArray(rs) ? rs : []
+}
+
+// 把带 roleId 的档案实时展开为完整配置视图；缺失角色或托管模式无 roleId 一律 fail-closed 返回 null。
+function resolveProfileView(prof, roles) {
+  if (!prof || typeof prof !== 'object') return null
+  if (prof.roleId) {
+    const r = (roles || []).find(x => x && x.id === prof.roleId)
+    if (!r) return null
+    return {
+      ...prof,
+      own: r.own !== undefined ? r.own : 'all',
+      ups: r.ups !== undefined ? r.ups : 'all',
+      regions: r.regions !== undefined ? r.regions : 'all',
+      pols: r.pols !== undefined ? r.pols : 'all',
+      polsExclude: Array.isArray(r.polsExclude) ? r.polsExclude : [],
+      policies: Array.isArray(r.policies) ? r.policies : 'inherit',
+      mode: r.mode === 'blacklist' ? 'blacklist' : 'whitelist',
+      roleName: r.name || r.id
+    }
+  }
+  if (isManagedProfiles()) return null
+  return prof
 }
 // 「重置订阅」用的默认档案，token 一律新生成。沿用 SETUP_TOKEN 的话，管理员之前因泄露
 // 换掉的那个地址（默认订阅的 token 就是它，deploy.sh 还把它打印在终端上）会重新生效
@@ -708,9 +755,9 @@ function groupMemberKey(m) {
   return s && !s.includes(':') ? s : ''
 }
 
-// 找出所有仍在引用 grp:<id> 的全局策略、订阅专属策略与链式代理。
+// 找出所有仍在引用 grp:<id> 的全局策略、订阅/套餐专属策略与链式代理。
 // 删除或停用节点组前必须拦截，避免严格策略静默回落或链式中转悬空。
-function groupRefs(id, globals, profiles, chains) {
+function groupRefs(id, globals, profiles, chains, roles) {
   const ref = 'grp:' + String(id || '')
   const out = []
   const add = who => { if (who && !out.includes(who)) out.push(who) }
@@ -721,6 +768,12 @@ function groupRefs(id, globals, profiles, chains) {
     if (!Array.isArray(prof.policies)) continue
     for (const pol of prof.policies) {
       if (targetList(pol).some(tg => String(tg) === ref)) add(`策略「${prof.name || '订阅'}/${pol.name}」`)
+    }
+  }
+  for (const rl of (roles || [])) {
+    if (!Array.isArray(rl.policies)) continue
+    for (const pol of rl.policies) {
+      if (targetList(pol).some(tg => String(tg) === ref)) add(`套餐「${rl.name || rl.id}/${pol.name}」`)
     }
   }
   for (const c of (chains || [])) {
@@ -745,10 +798,14 @@ function resolveGroups(groups, own, reserved) {
     const name = ruleName(g.name || '')
     if (!id || seenId.has(id) || !name || isGroupReserved(name)) continue
     const members = []
+    let restricted = false
     for (const m of (Array.isArray(g.members) ? g.members : [])) {
       const k = groupMemberKey(m)
       const node = k ? (own || {})[k] : null
-      if (node && node.name && !members.includes(node.name)) members.push(node.name)
+      if (node && node.name) {
+        if (isRestrictedNode(node)) restricted = true
+        if (!members.includes(node.name)) members.push(node.name)
+      }
     }
     if (!members.length) continue
     const collapsed = members.length === 1
@@ -760,7 +817,7 @@ function resolveGroups(groups, own, reserved) {
     const interval = Number.isFinite(iv) && iv >= 10 && iv <= 86400 ? iv : DEFAULT_GROUP_INTERVAL
     seenId.add(id)
     if (!collapsed) used.add(name)
-    out.push({ id, name, strategy, url, interval, members, collapsed, target: collapsed ? members[0] : name })
+    out.push({ id, name, strategy, url, interval, members, collapsed, restricted, target: collapsed ? members[0] : name })
   }
   return out
 }
@@ -789,9 +846,19 @@ function resolveChains(chains, pool, own, liveKeys, groups) {
     if (c.enabled === false) continue
     const land = byKey[c.out]
     if (!land) continue                       // 落地节点没了（机场改名/下线），整条链跳过
-    const via = resolveTarget(c.via, liveKeys, own, null, false, groups)
+    const rawVia = String(c.via || '').trim()
+    // 中转指向的自有节点或节点组若被当前订阅/套餐排除，整条链直接跳过，绝不退回「节点选择」泄露给无权套餐
+    if (rawVia.startsWith('own:') && !(own || {})[rawVia.slice(4)]) continue
+    if (rawVia.startsWith('grp:') && !(groups || []).some(g => g && g.id === rawVia.slice(4))) continue
+    const via = resolveTarget(rawVia, liveKeys, own, null, false, groups)
     if (!via || via === c.name) continue      // 中转解析不出来，或指向自己
-    out.push({ id: c.id, name: c.name, via, land })
+    let restricted = isRestrictedNode(c)
+    if (rawVia.startsWith('own:') && isRestrictedNode((own || {})[rawVia.slice(4)])) restricted = true
+    if (rawVia.startsWith('grp:')) {
+      const g = (groups || []).find(x => x && x.id === rawVia.slice(4))
+      if (g && g.restricted) restricted = true
+    }
+    out.push({ id: c.id, name: c.name, via, land, restricted })
   }
   return out
 }
@@ -806,23 +873,36 @@ function chainLandingWarn(kv) {
 }
 
 // 按档案裁剪出这份订阅该看到的内容。
-// 档案带专属策略时直接用它，否则回落到全局策略并按 pols 白名单裁剪。
+// 档案带专属策略时直接用它，否则回落到全局策略并按 pols 白名单与 polsExclude 排除项裁剪。
+// Phase 2 一人一密：prof.creds 存在时，按节点 credScope 动态替换为个人密码；对应作用域为空时直接剔除节点，绝不回落到共享密码。
 function applyProfile(prof, own, up, globalPolicies) {
   const inList = (v, x) => v === 'all' || (Array.isArray(v) && v.includes(x))
+  const creds = (prof && prof.creds && typeof prof.creds === 'object') ? prof.creds : null
   const fOwn = {}
-  for (const [k, n] of Object.entries(own)) if (inList(prof.own, k)) fOwn[k] = n
+  for (const [k, n] of Object.entries(own)) {
+    if (!inList(prof.own, k)) continue
+    if (creds && n && n.type === 'anytls' && (n.credScope === 'anytls_std' || n.credScope === 'anytls_res')) {
+      const pw = n.credScope === 'anytls_res' ? String(creds.res || '') : String(creds.std || '')
+      if (!pw) continue
+      fOwn[k] = { ...n, u: pw }
+    } else {
+      fOwn[k] = n
+    }
+  }
   const fUp = up.filter(n => inList(prof.ups, n.up) && inList(prof.regions, n.region))
+  const exPol = new Set(Array.isArray(prof.polsExclude) ? prof.polsExclude.map(String) : [])
   const fPol = Array.isArray(prof.policies)
     ? prof.policies.filter(p => p.enabled !== false)
-    : globalPolicies.filter(p => inList(prof.pols, p.id))
+    : globalPolicies.filter(p => inList(prof.pols, p.id) && !exPol.has(p.id))
   return { own: fOwn, up: fUp, policies: fPol }
 }
 
 // 严格策略指向的自有节点（或负载均衡节点组的全部成员）被订阅排除时，在管理端点名提示。
 // 策略可选择目标缺失时拒绝；旧策略默认继续回落，以免改变现有订阅的行为。
 function strictLost(prof, globals, groups) {
+  const exPol = new Set(Array.isArray(prof.polsExclude) ? prof.polsExclude.map(String) : [])
   const pols = Array.isArray(prof.policies) ? prof.policies
-    : (globals || []).filter(p => prof.pols === 'all' || (Array.isArray(prof.pols) && prof.pols.includes(p.id)))
+    : (globals || []).filter(p => (prof.pols === 'all' || (Array.isArray(prof.pols) && prof.pols.includes(p.id))) && !exPol.has(p.id))
   const hasOwn = k => prof.own === 'all' || (Array.isArray(prof.own) && prof.own.includes(k))
   const grpMap = new Map((groups || []).filter(g => g && g.enabled !== false).map(g => [g.id, g]))
   const grpLost = id => {
@@ -870,7 +950,7 @@ async function kvPut(key, val) {
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 // 备份覆盖的全部配置项。缓存、快照、拉取记录、登录凭据都不在内（快照另外单独带）。
-const BACKUP_KEYS = ['settings', 'nodes', 'upstreams', 'overrides', 'profiles', 'policies', 'lib', 'chains', 'groups']
+const BACKUP_KEYS = ['settings', 'nodes', 'upstreams', 'overrides', 'profiles', 'policies', 'lib', 'chains', 'groups', 'roles']
 
 // ---------- 认证 ----------
 
@@ -2080,11 +2160,15 @@ async function renderSub(prof, fmt, opts, event) {
   // upstream=false：应急开关，只下发自有节点
   const d = opts.upstream === false ? { all: [], meta: {} } : await swrNodes(event)
   const up = (d.all || []).filter(n => !n.off)
-  const [rawOwn, rawPol, lib, set, chains, groups, ups] = await Promise.all([loadOwn(), loadPolicies(), loadLib(), loadSettings(), loadChains(), loadGroups(), kvGet('upstreams', [])])
-  const f = applyProfile(prof, rawOwn, up, rawPol.filter(p => p.enabled !== false))
-  // URL 上的 mode 优先，其次用档案自己的设定
-  const black = (opts.mode || prof.mode || 'whitelist') === 'blacklist'
-  const out = { fmt, usage: usageOf(prof, ups, d.meta), ext: '', nodes: Object.keys(f.own).length + f.up.length, policies: f.policies.length }
+  const [rawOwn, rawPol, lib, set, chains, groups, ups, roles] = await Promise.all([
+    loadOwn(), loadPolicies(), loadLib(), loadSettings(), loadChains(), loadGroups(), kvGet('upstreams', []), loadRoles()
+  ])
+  const view = prof && prof.roleId ? resolveProfileView(prof, roles) : prof
+  if (!view) return null
+  const f = applyProfile(view, rawOwn, up, rawPol.filter(p => p.enabled !== false))
+  // URL 上的 mode 优先，其次用档案/套餐自己的设定
+  const black = (opts.mode || view.mode || 'whitelist') === 'blacklist'
+  const out = { fmt, usage: usageOf(view, ups, d.meta), ext: '', nodes: Object.keys(f.own).length + f.up.length, policies: f.policies.length }
   // 链式节点是 Clash / sing-box 专有能力，分享链接格式里没有对应表达，
   // 只能整条略过 —— 硬塞一个落地节点进去会变成不带中转的直连，出口 IP 全变。
   if (fmt === 'share') return { ...out, body: genShare(f.up, f.own, set), type: 'text/plain; charset=utf-8' }
@@ -2120,7 +2204,8 @@ async function recordHitNow(prof, req, fmt) {
   if (same && now - same.at < HIT_GAP) return
   const day = new Date(now).toISOString().slice(0, 10)
   if (rec.day !== day) { rec.day = day; rec.writes = 0 }
-  if (rec.writes >= HIT_DAY_MAX) return
+  const dayLimit = isManagedProfiles() ? 10 : HIT_DAY_MAX
+  if (rec.writes >= dayLimit) return
   rec.writes++
   const cf = req.cf || {}
   const entry = { ua, ip, fmt, at: now, first: same ? same.first : now, country: cf.country || '', city: cf.city || '' }
@@ -2144,8 +2229,10 @@ async function handle(req, event) {
   // 不拦的话 /?token= 就能拿到完整订阅。
   const tk = url.searchParams.get('token') || ''
   if (tk.length < 16) return new Response('x', { status: 403 })
-  const profiles = await loadProfiles()
-  const prof = profiles.find(p => p.enabled !== false && typeof p.token === 'string' && safeEq(p.token, tk))
+  const [profiles, roles] = await Promise.all([loadProfiles(), loadRoles()])
+  const rawProf = profiles.find(p => p.enabled !== false && typeof p.token === 'string' && safeEq(p.token, tk))
+  if (!rawProf) return new Response('x', { status: 403 })
+  const prof = resolveProfileView(rawProf, roles)
   if (!prof) return new Response('x', { status: 403 })
 
   // 格式判定：显式 fmt 优先，否则按 UA 猜。
@@ -2161,6 +2248,7 @@ async function handle(req, event) {
     upstream: url.searchParams.get('upstream') !== '0',
     mode: url.searchParams.get('mode') || ''
   }, event)
+  if (!r) return new Response('x', { status: 403 })
   if (event && event.waitUntil) event.waitUntil(recordHit(prof, req, r.fmt).catch(() => {}))
 
   const h = {
@@ -2198,6 +2286,185 @@ const ADMIN_HEADERS = {
   'X-Frame-Options': 'DENY',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer'
+}
+
+function adminHeaders() {
+  const eo = embedOrigin()
+  if (!eo) return ADMIN_HEADERS
+  const h = { ...ADMIN_HEADERS }
+  h['Content-Security-Policy'] = ADMIN_HEADERS['Content-Security-Policy'].replace("frame-ancestors 'none'", `frame-ancestors 'self' ${eo}`)
+  delete h['X-Frame-Options']
+  return h
+}
+
+// 无状态短命 SSO 票据防重放（同 isolate 内存 + 本机房 Cache API，0 KV 写入）
+const USED_SSO = new Map()
+async function consumeSsoTicket(req, ticket) {
+  const tk = syncToken()
+  const eo = embedOrigin()
+  if (!tk || !eo) return false
+  const parts = String(ticket || '').split('.')
+  if (parts.length !== 3) return false
+  const [expStr, nonce, sig] = parts
+  if (!/^\d{13,16}$/.test(expStr) || !/^[a-fA-F0-9]{16,64}$/.test(nonce) || !sig) return false
+  const exp = Number(expStr)
+  const now = Date.now()
+  if (!(exp > now) || exp - now > 45_000) return false
+  const expected = await hmac(tk, `sso:${expStr}:${nonce}`)
+  if (!safeEq(sig, expected)) return false
+  // 清理过期条目并做容量封顶，防内存泄漏
+  if (USED_SSO.size > 2000) {
+    for (const [k, v] of USED_SSO) if (v <= now) USED_SSO.delete(k)
+    if (USED_SSO.size > 2000) USED_SSO.clear()
+  }
+  if (USED_SSO.has(nonce)) return false
+  const cacheKey = new Request(new URL('/__sso/' + encodeURIComponent(nonce), req.url))
+  if (typeof caches !== 'undefined') {
+    try { if (await caches.default.match(cacheKey)) return false } catch (e) {}
+  }
+  USED_SSO.set(nonce, exp)
+  if (typeof caches !== 'undefined') {
+    try { await caches.default.put(cacheKey, new Response('1', { headers: { 'Cache-Control': 'max-age=60' } })) } catch (e) {}
+  }
+  return true
+}
+
+function checkSyncAuth(req) {
+  const tk = syncToken()
+  if (!tk) return false
+  const auth = req.headers.get('Authorization') || ''
+  if (!/^Bearer\s+/i.test(auth)) return false
+  return safeEq(auth.replace(/^Bearer\s+/i, '').trim(), tk)
+}
+
+async function internalRoute(req, url) {
+  if (!hasKV) return json({ ok: false, msg: 'KV 未绑定，无法读写配置' }, 500)
+  if (!checkSyncAuth(req)) return json({ ok: false, msg: '内部鉴权失败' }, 401)
+  const p = url.pathname
+
+  if (p === '/api/internal/roles' && req.method === 'GET') {
+    const [roles, own, profs] = await Promise.all([loadRoles(), loadOwn(), kvGet('profiles', [])])
+    const list = Array.isArray(profs) ? profs : []
+    const counts = {}
+    for (const x of list) if (x && x.roleId) counts[x.roleId] = (counts[x.roleId] || 0) + 1
+    return json({
+      ok: true,
+      managed: isManagedProfiles(),
+      roles: roles.map(r => {
+        const ownKeys = r.own === 'all' ? Object.keys(own) : (Array.isArray(r.own) ? r.own : [])
+        const hasRestricted = ownKeys.some(k => isRestrictedNode(own[k]))
+        return {
+          id: r.id,
+          name: r.name,
+          description: r.description || '',
+          mode: r.mode === 'blacklist' ? 'blacklist' : 'whitelist',
+          hasRestricted,
+          memberCount: counts[r.id] || 0
+        }
+      })
+    })
+  }
+
+  if (p === '/api/internal/profiles' && req.method === 'GET') {
+    const profs = await kvGet('profiles', [])
+    return json({ ok: true, managed: isManagedProfiles(), profiles: Array.isArray(profs) ? profs : [] })
+  }
+
+  if (p === '/api/internal/profiles' && (req.method === 'PUT' || req.method === 'POST')) {
+    const b = await req.json().catch(() => ({}))
+    if (!Array.isArray(b.profiles)) return json({ ok: false, msg: 'profiles 必须是数组' }, 400)
+    const [roles, beforeRaw] = await Promise.all([loadRoles(), kvGet('profiles', [])])
+    const before = Array.isArray(beforeRaw) ? beforeRaw : []
+    const roleIds = new Set(roles.map(r => r.id))
+
+    if (b.profiles.length === 0 && before.length > 0 && !b.allowEmpty) {
+      return json({ ok: false, msg: '拒绝将非空订阅列表覆盖为空，确需清空请显式传 allowEmpty: true' }, 400)
+    }
+
+    const clean = []
+    const seenIds = new Set()
+    const seenTokens = new Set()
+    for (const x of b.profiles) {
+      if (!x || typeof x !== 'object') return json({ ok: false, msg: '成员数据格式错误' }, 400)
+      const id = String(x.id || '').trim()
+      const name = String(x.name || '').trim().slice(0, 40)
+      const token = String(x.token || '').trim()
+      const roleId = String(x.roleId || '').trim()
+      if (!/^[\w-]{1,48}$/.test(id) || BAD_KEYS.has(id)) return json({ ok: false, msg: `成员标识「${id}」不合法` }, 400)
+      if (seenIds.has(id)) return json({ ok: false, msg: `成员标识「${id}」重复` }, 400)
+      if (!name) return json({ ok: false, msg: `成员「${id}」名称不能为空` }, 400)
+      if (!/^[A-Za-z0-9_-]{16,64}$/.test(token)) return json({ ok: false, msg: `成员「${name}」的 token 需为 16-64 位字母数字（可含 _ -）` }, 400)
+      if (seenTokens.has(token)) return json({ ok: false, msg: 'token 重复，无法区分订阅' }, 400)
+      if (!roleId) return json({ ok: false, msg: `成员「${name}」缺少 roleId` }, 400)
+      if (!roleIds.has(roleId)) return json({ ok: false, msg: `成员「${name}」指向的套餐「${roleId}」不存在` }, 400)
+      seenIds.add(id)
+      seenTokens.add(token)
+      const rec = {
+        id,
+        name,
+        token,
+        enabled: x.enabled !== false,
+        roleId,
+        note: String(x.note || '').slice(0, 80)
+      }
+      if (x.creds && typeof x.creds === 'object' && !Array.isArray(x.creds)) {
+        const std = String(x.creds.std || '').trim().slice(0, 128)
+        const res = String(x.creds.res || '').trim().slice(0, 128)
+        if (std || res) rec.creds = { std, res }
+      }
+      clean.push(rec)
+    }
+
+    // 首次迁移时支持无损迁移历史拉取日志 hits:<oldId> → hits:<newId>
+    const mig = (b.migrateHits && typeof b.migrateHits === 'object' && !Array.isArray(b.migrateHits)) ? b.migrateHits : null
+    const migratedNewIds = new Set()
+    if (mig) {
+      for (const [oldId, newId] of Object.entries(mig)) {
+        if (!oldId || !newId || oldId === newId || !seenIds.has(newId)) continue
+        const existingNew = await kvGet('hits:' + newId, null)
+        if (existingNew) continue
+        const oldHit = await kvGet('hits:' + oldId, null)
+        if (oldHit) {
+          await kvPut('hits:' + newId, oldHit)
+          migratedNewIds.add(newId)
+        }
+      }
+    }
+
+    await kvPut('profiles', clean)
+    for (const x of before) {
+      if (x && x.id && !seenIds.has(x.id)) {
+        await CONF.delete('hits:' + x.id)
+      }
+    }
+    const hash = await sha256(JSON.stringify(clean))
+    return json({ ok: true, count: clean.length, hash, migratedHits: migratedNewIds.size })
+  }
+
+  if (p === '/api/internal/hits' && req.method === 'GET') {
+    const oneId = (url.searchParams.get('id') || '').trim()
+    if (oneId) {
+      const h = await kvGet('hits:' + oneId, null)
+      return json({ ok: true, id: oneId, hits: (h && Array.isArray(h.list)) ? h.list : [] })
+    }
+    const idsParam = (url.searchParams.get('ids') || '').trim()
+    let ids = []
+    if (idsParam) {
+      ids = [...new Set(idsParam.split(',').map(s => s.trim()).filter(Boolean))].slice(0, 50)
+    } else {
+      const profs = await kvGet('profiles', [])
+      ids = (Array.isArray(profs) ? profs : []).map(x => x && x.id).filter(Boolean).slice(0, 50)
+    }
+    const pairs = await Promise.all(ids.map(async id => {
+      const h = await kvGet('hits:' + id, null)
+      return [id, (h && Array.isArray(h.list)) ? h.list : []]
+    }))
+    const hits = {}
+    for (const [id, list] of pairs) hits[id] = list
+    return json({ ok: true, hits })
+  }
+
+  return json({ ok: false, msg: '404' }, 404)
 }
 
 // 写操作只接受本站页面发起的请求。cookie 是 SameSite=Lax，跨站 POST 本来就带不上它，
@@ -2241,6 +2508,28 @@ async function adminRoute(req, url) {
     return json({ ok: true }, 200, { 'Set-Cookie': sessCookie(await makeCookie(), req) })
   }
 
+  // 内嵌免密 SSO 换票入口（仅在同时配置 SUB_SYNC_TOKEN 与 EMBED_ORIGIN 时开放）
+  if (url.pathname === '/admin/sso' && req.method === 'GET') {
+    if (!hasKV) return json({ ok: false, msg: 'KV 未绑定' }, 500)
+    if (!syncToken() || !embedOrigin()) return new Response('Not Found', { status: 404 })
+    const okTicket = await consumeSsoTicket(req, url.searchParams.get('ticket') || '')
+    if (!okTicket) {
+      return new Response('SSO 票据无效或已过期，请刷新主控页面重试', {
+        status: 401,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }
+      })
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: '/admin?embed=1',
+        'Set-Cookie': sessCookie(await makeCookie(), req),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer'
+      }
+    })
+  }
+
   // 登出只收本站页面发来的 POST：GET 登出、跨站表单都能被别的网站用来把管理员踢下线
   if (url.pathname === '/admin/logout') {
     if (req.method !== 'POST') return new Response(null, { status: 302, headers: { Location: '/admin' } })
@@ -2251,10 +2540,16 @@ async function adminRoute(req, url) {
   const authed = await checkCookie(req)
   const inited = !!(await kvGet('auth:password', null))
   // 手动部署没注入 SETUP_TOKEN 时，初始化不需要令牌，页面上也就不该要人去填
-  return new Response(adminHTML(authed, inited, !!INIT_TOKEN), { headers: ADMIN_HEADERS })
+  const embed = url.searchParams.get('embed') === '1' && !!embedOrigin()
+  return new Response(adminHTML(authed, inited, !!INIT_TOKEN, {
+    managed: isManagedProfiles(),
+    embed,
+    embedOrigin: embedOrigin()
+  }), { headers: adminHeaders() })
 }
 
 async function apiRoute(req, url, event) {
+  if (url.pathname.startsWith('/api/internal/')) return internalRoute(req, url)
   if (!hasKV) return json({ ok: false, msg: 'KV 未绑定，无法读写配置' }, 500)
   if (!await checkCookie(req)) return json({ ok: false, msg: '未登录' }, 401)
   if (crossSite(req, url)) return json({ ok: false, msg: '拒绝跨站请求' }, 403)
@@ -2486,15 +2781,28 @@ async function apiRoute(req, url, event) {
 
   // 分流策略：读取时附带可选目标（自有节点 + 当前真有节点的地区），
   // 避免前端把策略指向一个不存在的地区、生成悬空引用。
-  // 策略读写。带 pf=<档案id> 时操作该订阅的专属策略，不带则操作全局。
+  // 策略读写。带 pf=<档案id> 时操作该订阅的专属策略，带 role=<套餐id> 时操作该套餐模板的专属策略，不带则操作全局。
   if (p === '/api/policies') {
+    const managed = isManagedProfiles()
     if (req.method === 'POST') {
       const b = await req.json().catch(() => ({}))
       const pf = b.pf ? String(b.pf) : ''
+      const roleId = b.role ? String(b.role) : ''
+      if (managed && pf) {
+        return json({ ok: false, msg: '人员与订阅已由主控台统一托管，请改为编辑全局策略或套餐模板策略' }, 403)
+      }
 
       // 切换继承 / 专属
       if (b.act === 'detach' || b.act === 'inherit') {
-        if (!pf) return json({ ok: false, msg: '缺少订阅标识' }, 400)
+        if (roleId) {
+          const roles = await loadRoles()
+          const r = roles.find(x => x.id === roleId)
+          if (!r) return json({ ok: false, msg: '套餐模板不存在' }, 400)
+          r.policies = b.act === 'detach' ? JSON.parse(JSON.stringify(await loadPolicies())) : 'inherit'
+          await kvPut('roles', roles)
+          return json({ ok: true, own: false, policies: profilePolicies(r, await loadPolicies()), inherit: r.policies === 'inherit' })
+        }
+        if (!pf) return json({ ok: false, msg: '缺少订阅或套餐标识' }, 400)
         const profs = await loadProfiles()
         const t = profs.find(x => x.id === pf)
         if (!t) return json({ ok: false, msg: '订阅不存在' }, 400)
@@ -2508,6 +2816,14 @@ async function apiRoute(req, url, event) {
         const existingGroups = await loadGroups()
         const dupDef = DEFAULT_POLICIES.find(x => existingGroups.some(g => g.name === x.name || ruleName(g.name) === ruleName(x.name)))
         if (dupDef) return json({ ok: false, msg: `默认策略「${dupDef.name}」与现有负载均衡节点组重名，请先修改该节点组名称后再恢复默认` }, 400)
+        if (roleId) {
+          const roles = await loadRoles()
+          const r = roles.find(x => x.id === roleId)
+          if (!r) return json({ ok: false, msg: '套餐模板不存在' }, 400)
+          r.policies = JSON.parse(JSON.stringify(DEFAULT_POLICIES))
+          await kvPut('roles', roles)
+          return json({ ok: true, policies: r.policies, inherit: false })
+        }
         if (pf) {
           const profs = await loadProfiles()
           const t = profs.find(x => x.id === pf)
@@ -2550,6 +2866,14 @@ async function apiRoute(req, url, event) {
       const dupGrp = clean.find(x => existingGroups.some(g => g.name === x.name || ruleName(g.name) === ruleName(x.name)))
       if (dupGrp) return json({ ok: false, msg: `策略名称「${dupGrp.name}」与现有负载均衡节点组重名，客户端会拒绝加载` }, 400)
 
+      if (roleId) {
+        const roles = await loadRoles()
+        const r = roles.find(x => x.id === roleId)
+        if (!r) return json({ ok: false, msg: '套餐模板不存在' }, 400)
+        r.policies = clean
+        await kvPut('roles', roles)
+        return json({ ok: true, policies: clean, inherit: false })
+      }
       if (pf) {
         const profs = await loadProfiles()
         const t = profs.find(x => x.id === pf)
@@ -2562,30 +2886,36 @@ async function apiRoute(req, url, event) {
       return json({ ok: true, policies: clean, inherit: true })
     }
 
-    const pfId = url.searchParams.get('pf') || ''
-    const [globals, profs, allGroups, own, chains, kvLib] = await Promise.all([
-      loadPolicies(), loadProfiles(), loadGroups(), loadOwn(), loadChains(), kvGet('lib', {})
+    const pfId = managed ? '' : (url.searchParams.get('pf') || '')
+    const roleId = url.searchParams.get('role') || ''
+    const [globals, profs, roles, allGroups, own, chains, kvLib] = await Promise.all([
+      loadPolicies(), loadProfiles(), loadRoles(), loadGroups(), loadOwn(), loadChains(), kvGet('lib', {})
     ])
-    const cur = pfId ? profs.find(x => x.id === pfId) : null
+    const curRole = roleId ? roles.find(x => x.id === roleId) : null
+    const curProf = !curRole && pfId ? profs.find(x => x.id === pfId) : null
+    const cur = curRole || curProf
     const live = [...new Set((await cachedNodes()).map(n => n.region))]
     return json({
       ok: true,
+      managed,
       policies: cur ? profilePolicies(cur, globals) : globals,
       inherit: cur ? !Array.isArray(cur.policies) : true,
-      profiles: profs.map(x => ({ id: x.id, name: x.name, own: Array.isArray(x.policies) })),
+      profiles: managed ? [] : profs.map(x => ({ id: x.id, name: x.name, own: Array.isArray(x.policies) })),
+      roles: roles.map(x => ({ id: x.id, name: x.name, own: Array.isArray(x.policies) })),
       pf: pfId,
+      role: roleId,
       lib: await loadLib(),
       // 域名库页要分清：内置（可恢复）/ 改过的内置 / 自定义（可删），以及谁在引用
       builtin: Object.keys(PRESETS),
       custom: Object.keys(kvLib && typeof kvLib === 'object' ? kvLib : {}),
-      refs: libRefs(globals, profs),
+      refs: libRefs(globals, managed ? [] : profs, roles),
       groupNames: allGroups.map(g => g.name),
       targets: [
         { v: 'all', label: '🚀 节点选择（全部）' },
         ...allGroups.filter(g => g.enabled !== false).map(g => ({ v: 'grp:' + g.id, label: g.name + '（负载均衡）' })),
-        ...Object.entries(own).map(([k, n]) => ({ v: 'own:' + k, label: n.name + '（自有）' })),
+        ...Object.entries(own).map(([k, n]) => ({ v: 'own:' + k, label: n.name + (isRestrictedNode(n) ? '（自有 · 受限）' : '（自有）') })),
         // 链式排在地区组前面：会用到它的多半是 AI 这类专门指定出口的策略
-        ...chains.filter(c => c.enabled !== false).map(c => ({ v: 'chain:' + c.id, label: c.name + '（链式）' })),
+        ...chains.filter(c => c.enabled !== false).map(c => ({ v: 'chain:' + c.id, label: c.name + (isRestrictedNode(c) ? '（链式 · 受限）' : '（链式）') })),
         ...REGIONS.filter(r => live.includes(r.key)).map(r => ({ v: 'region:' + r.key, label: `${r.flag} ${r.cn}（机场）` })),
         { v: 'direct', label: '直连' },
         { v: 'reject', label: '拒绝' }
@@ -2593,8 +2923,116 @@ async function apiRoute(req, url, event) {
     })
   }
 
-  // 订阅档案：一个 token 一份配置视图
+  // 套餐模板：托管模式下定义各套餐包含的自有节点 / 机场 / 地区 / 分流策略
+  if (p === '/api/roles') {
+    if (req.method === 'POST') {
+      const b = await req.json().catch(() => ({}))
+      const [roles, own, groups, profsRaw] = await Promise.all([
+        loadRoles(), loadOwn(), loadGroups(), kvGet('profiles', [])
+      ])
+      const profs = Array.isArray(profsRaw) ? profsRaw : []
+      if (b.act === 'del') {
+        const id = String(b.id || '').trim()
+        const idx = roles.findIndex(x => x.id === id)
+        if (idx < 0) return json({ ok: false, msg: '套餐模板不存在' }, 404)
+        const usedBy = profs.filter(x => x && x.roleId === id)
+        if (usedBy.length) {
+          return json({ ok: false, msg: `套餐「${roles[idx].name}」仍有 ${usedBy.length} 位成员在使用，请先在主控台调整这些成员的套餐后再删除` }, 400)
+        }
+        roles.splice(idx, 1)
+        await kvPut('roles', roles)
+        return json({ ok: true, roles })
+      }
+      if (b.act === 'save') {
+        const norm = v => v === 'all' ? 'all' : (Array.isArray(v) ? [...new Set(v.map(String).filter(Boolean))] : 'all')
+        const rawId = String(b.id || '').trim()
+        const idx = roles.findIndex(x => x.id === rawId)
+        const id = idx >= 0 ? roles[idx].id : (rawId || ('role_' + randHex(4)))
+        if (!/^[a-zA-Z0-9_-]{2,32}$/.test(id) || BAD_KEYS.has(id)) {
+          return json({ ok: false, msg: '套餐标识需为 2-32 位字母、数字、下划线或连字符' }, 400)
+        }
+        const name = String(b.name || '').trim().slice(0, 30)
+        if (!name) return json({ ok: false, msg: '套餐名称不能为空' }, 400)
+        if (roles.some((r, j) => j !== idx && r.name === name)) {
+          return json({ ok: false, msg: `已有同名套餐「${name}」` }, 400)
+        }
+        const ownVal = norm(b.own)
+        const upsVal = norm(b.ups)
+        const regVal = norm(b.regions)
+        const polsVal = norm(b.pols)
+        const polsExclude = Array.isArray(b.polsExclude) ? [...new Set(b.polsExclude.map(String).filter(Boolean))].slice(0, 100) : []
+        const ownEmpty = Array.isArray(ownVal) && !ownVal.length
+        const upsEmpty = Array.isArray(upsVal) && !upsVal.length
+        const regEmpty = Array.isArray(regVal) && !regVal.length
+        if (ownEmpty && (upsEmpty || regEmpty)) {
+          return json({ ok: false, msg: `套餐「${name}」筛选后一个节点都不剩，会下发空订阅` }, 400)
+        }
+        const visOwnKeys = ownVal === 'all' ? Object.keys(own) : ownVal.filter(k => Object.prototype.hasOwnProperty.call(own, k))
+        const hasOpenOwn = visOwnKeys.some(k => !isRestrictedNode(own[k]))
+        const hasAirport = !(upsEmpty || regEmpty)
+        if (!hasOpenOwn && !hasAirport && visOwnKeys.length > 0) {
+          return json({ ok: false, msg: `套餐「${name}」只包含受限/家宽节点且未包含机场节点，会导致「🚀 节点选择」无可用节点` }, 400)
+        }
+        const existingPolicies = idx >= 0 ? roles[idx].policies : 'inherit'
+        const policies = b.policies !== undefined
+          ? (Array.isArray(b.policies) ? b.policies : 'inherit')
+          : existingPolicies
+        if (Array.isArray(policies) && groups.length) {
+          const dupGrp = policies.find(pol => pol && groups.some(g => g.name === pol.name || ruleName(g.name) === ruleName(pol.name)))
+          if (dupGrp) return json({ ok: false, msg: `套餐「${name}」的专属策略「${dupGrp.name}」与现有负载均衡节点组重名` }, 400)
+        }
+        const rec = {
+          id,
+          name,
+          description: String(b.description || '').trim().slice(0, 80),
+          own: ownVal,
+          ups: upsVal,
+          regions: regVal,
+          pols: polsVal,
+          polsExclude,
+          policies,
+          mode: b.mode === 'blacklist' ? 'blacklist' : 'whitelist'
+        }
+        if (idx >= 0) roles[idx] = rec; else roles.push(rec)
+        await kvPut('roles', roles)
+        return json({ ok: true, role: rec, roles, warnNoOpenOwn: !hasOpenOwn })
+      }
+      return json({ ok: false, msg: '未知操作' }, 400)
+    }
+
+    const [roles, own, ups, globals, groups, profsRaw] = await Promise.all([
+      loadRoles(), loadOwn(), kvGet('upstreams', []), loadPolicies(), loadGroups(), kvGet('profiles', [])
+    ])
+    const profs = Array.isArray(profsRaw) ? profsRaw : []
+    const liveRegions = [...new Set((await cachedNodes()).map(n => n.region))]
+    const memberCounts = {}
+    for (const x of profs) if (x && x.roleId) memberCounts[x.roleId] = (memberCounts[x.roleId] || 0) + 1
+    const lost = {}
+    for (const r of roles) {
+      const l = strictLost(r, globals, groups)
+      if (l.length) lost[r.id] = l
+    }
+    return json({
+      ok: true,
+      managed: isManagedProfiles(),
+      roles,
+      memberCounts,
+      lost,
+      opts: {
+        own: Object.entries(own).map(([k, n]) => ({ v: k, label: n.name + (isRestrictedNode(n) ? '（受限）' : ''), restricted: isRestrictedNode(n) })),
+        ups: (Array.isArray(ups) ? ups : []).map(u => ({ v: u.id, label: u.name })),
+        regions: REGIONS.filter(r => liveRegions.includes(r.key) || roles.some(x => Array.isArray(x.regions) && x.regions.includes(r.key)))
+          .map(r => ({ v: r.key, label: `${r.flag} ${r.cn}` + (liveRegions.includes(r.key) ? '' : '（当前无节点）') })),
+        pols: globals.map(x => ({ v: x.id, label: x.name + (x.enabled === false ? '（已停用）' : '') }))
+      }
+    })
+  }
+
+  // 订阅档案：一个 token 一份配置视图（托管模式下读写均锁死为 403，改由主控台经 /api/internal/profiles 单向同步）
   if (p === '/api/profiles') {
+    if (isManagedProfiles()) {
+      return json({ ok: false, msg: '人员与订阅已由主控台统一托管，请在主控台的「团队与订阅」页面管理' }, 403)
+    }
     if (req.method === 'POST') {
       const b = await req.json().catch(() => ({}))
       if (b.act === 'reset') {
@@ -2684,8 +3122,8 @@ async function apiRoute(req, url, event) {
   // 负载均衡节点组：把同区的多个自有节点合成为 load-balance 组（仅支持 load-balance，不做 fallback）
   if (p === '/api/groups' && req.method === 'POST') {
     const body = await req.json().catch(() => ({}))
-    const [groups, own, chains, policies, profiles] = await Promise.all([
-      loadGroups(), loadOwn(), loadChains(), loadPolicies(), loadProfiles()
+    const [groups, own, chains, policies, profiles, roles] = await Promise.all([
+      loadGroups(), loadOwn(), loadChains(), loadPolicies(), loadProfiles(), loadRoles()
     ])
     const fmtRefs = refs => `${refs.slice(0, 3).join('、')}${refs.length > 3 ? ` 等 ${refs.length} 处` : ''}`
     if (body.act === 'save') {
@@ -2708,17 +3146,26 @@ async function apiRoute(req, url, event) {
         const dupPfPol = prof.policies.find(pol => pol && (pol.name === name || ruleName(pol.name) === normName))
         if (dupPfPol) return json({ ok: false, msg: `节点组名称不能与订阅「${prof.name || prof.id}」的专属策略「${dupPfPol.name}」重名` }, 400)
       }
+      for (const rl of (roles || [])) {
+        if (!Array.isArray(rl.policies)) continue
+        const dupRlPol = rl.policies.find(pol => pol && (pol.name === name || ruleName(pol.name) === normName))
+        if (dupRlPol) return json({ ok: false, msg: `节点组名称不能与套餐「${rl.name || rl.id}」的专属策略「${dupRlPol.name}」重名` }, 400)
+      }
       if (!Array.isArray(body.members) || !body.members.length)
         return json({ ok: false, msg: '至少选择一个自有节点' }, 400)
       const members = []
+      let hasRes = false, hasOpen = false
       for (const m of body.members) {
         const k = groupMemberKey(m)
         if (!k || !Object.prototype.hasOwnProperty.call(own, k))
           return json({ ok: false, msg: `成员「${String(m || '')}」不是已存在的自有节点` }, 400)
+        if (isRestrictedNode(own[k])) hasRes = true; else hasOpen = true
         const ref = 'own:' + k
         if (!members.includes(ref)) members.push(ref)
       }
       if (!members.length) return json({ ok: false, msg: '至少选择一个自有节点' }, 400)
+      if (hasRes && hasOpen)
+        return json({ ok: false, msg: '同一负载均衡节点组不能混编受限/家宽节点与普通节点，请拆成两个节点组' }, 400)
       const strategy = body.strategy === undefined || body.strategy === '' ? 'consistent-hashing' : String(body.strategy).trim()
       if (!GROUP_STRATEGIES.includes(strategy))
         return json({ ok: false, msg: '负载均衡策略仅支持 consistent-hashing 或 round-robin' }, 400)
@@ -2740,7 +3187,7 @@ async function apiRoute(req, url, event) {
       if (!id || BAD_KEYS.has(id) || (i < 0 && groups.some(g => g.id === id))) id = randHex(6)
       const enabled = body.enabled !== undefined ? !!body.enabled : (i >= 0 ? groups[i].enabled !== false : true)
       if (i >= 0 && groups[i].enabled !== false && !enabled) {
-        const refs = groupRefs(id, policies, profiles, chains)
+        const refs = groupRefs(id, policies, profiles, chains, roles)
         if (refs.length)
           return json({ ok: false, msg: `节点组「${groups[i].name}」仍被引用（${fmtRefs(refs)}），请先修改对应分流目标或链式中转后再停用` }, 400)
       }
@@ -2749,7 +3196,7 @@ async function apiRoute(req, url, event) {
     } else if (body.act === 'del') {
       const i = groups.findIndex(g => g.id === body.id)
       if (i >= 0) {
-        const refs = groupRefs(groups[i].id, policies, profiles, chains)
+        const refs = groupRefs(groups[i].id, policies, profiles, chains, roles)
         if (refs.length)
           return json({ ok: false, msg: `节点组「${groups[i].name}」仍被引用（${fmtRefs(refs)}），请先修改对应分流目标或链式中转后再删除` }, 400)
         groups.splice(i, 1)
@@ -2758,7 +3205,7 @@ async function apiRoute(req, url, event) {
       const g = groups.find(x => x.id === body.id)
       if (g) {
         if (g.enabled !== false) {
-          const refs = groupRefs(g.id, policies, profiles, chains)
+          const refs = groupRefs(g.id, policies, profiles, chains, roles)
           if (refs.length)
             return json({ ok: false, msg: `节点组「${g.name}」仍被引用（${fmtRefs(refs)}），请先修改对应分流目标或链式中转后再停用` }, 400)
         }
@@ -2814,6 +3261,7 @@ async function apiRoute(req, url, event) {
       if (chains.some((c, j) => j !== i && c.name === name)) return json({ ok: false, msg: '已有同名的链' }, 400)
       if (groups.some(g => g.name === name || ruleName(g.name) === ruleName(name))) return json({ ok: false, msg: `链名称不能与节点组「${name}」重名` }, 400)
       const rec = { id: body.id || randHex(6), name, via, out, enabled: i >= 0 ? chains[i].enabled !== false : true }
+      if (isRestrictedNode(body)) rec.restricted = true
       if (i >= 0) chains[i] = rec; else chains.push(rec)
     } else if (body.act === 'del') {
       const i = chains.findIndex(c => c.id === body.id)
@@ -2950,6 +3398,7 @@ async function apiRoute(req, url, event) {
         if (!name) return json({ ok: false, msg: '节点名称不能为空' }, 400)
         if (!v.s || !v.p || !v.u) return json({ ok: false, msg: `「${name}」缺少服务器/端口/密钥` }, 400)
         const n = { name, type, s: String(v.s).trim(), p: parseInt(v.p, 10) || 443, u: String(v.u).trim(), sni: String(v.sni || '').trim() }
+        if (isRestrictedNode(v)) n.restricted = true
         if (type === 'vless') {
           const net = (v.net === 'xhttp' || v.net === 'ws') ? v.net : 'tcp'
           n.net = net
@@ -2969,6 +3418,9 @@ async function apiRoute(req, url, event) {
         } else if (type === 'anytls') {
           // 只认真正的 true：表单里的 '0'、'false' 字符串都当作校验证书
           if (ownInsecure(v)) n.ins = true
+          const cs = String(v.credScope || '').trim()
+          if (!CRED_SCOPES.has(cs)) return json({ ok: false, msg: `「${name}」的凭据作用域「${cs}」不合法` }, 400)
+          if (cs) n.credScope = cs
           // 允许节点显式配置连接池回收参数；未配置时留空，生成阶段自动套用默认值 30 / 30 / 0
           for (const [kebab, camel] of [
             ['idle-session-check-interval', 'idleSessionCheckInterval'],
@@ -3018,17 +3470,31 @@ async function apiRoute(req, url, event) {
           }
         }
       }
+      for (const rl of await loadRoles()) {
+        if (!Array.isArray(rl.policies)) continue
+        for (const pol of rl.policies) {
+          for (const tg of targetList(pol)) {
+            if (String(tg).startsWith('own:')) note(`套餐「${rl.name || rl.id}」/${pol.name}`, String(tg).slice(4))
+          }
+        }
+      }
       const orphan = refd.find(x => !clean[x.key])
       if (orphan) return json({ ok: false, msg: `策略「${orphan.name}」仍引用自有节点「${orphan.key}」，请先改它的分流目标，或保留该节点后再保存` }, 400)
 
-      // 节点组同样引用自有节点：删掉成员前先挡住，同时避免节点名和节点组撞名
+      // 节点组同样引用自有节点：删掉成员前先挡住，且禁止修改受限标记后导致组内混编受限与普通节点
       const existingGroups = await loadGroups()
       for (const g of existingGroups) {
+        let gRes = false, gOpen = false
         for (const m of (Array.isArray(g.members) ? g.members : [])) {
           const k = groupMemberKey(m)
           if (k && !clean[k])
             return json({ ok: false, msg: `节点组「${g.name}」仍包含自有节点「${k}」，请先在节点组里移除该节点后再保存` }, 400)
+          if (k && clean[k]) {
+            if (isRestrictedNode(clean[k])) gRes = true; else gOpen = true
+          }
         }
+        if (gRes && gOpen)
+          return json({ ok: false, msg: `节点组「${g.name}」不能混编受限/家宽节点与普通节点，请先调整该节点组成员后再保存` }, 400)
       }
       const grpNameSet = new Set(existingGroups.map(g => g.name))
       const dupGrp = Object.values(clean).find(n => grpNameSet.has(n.name))
@@ -3043,12 +3509,22 @@ async function apiRoute(req, url, event) {
     for (const [k, n] of Object.entries(own)) { try { links[k] = shareLink({ name: n.name, own: true, o: n }) || '' } catch (e) {} }
     return json({ ok: true, own, links })
   }
-  // 订阅预览：某份订阅在某种客户端格式下的完整内容。
+  // 订阅预览：某份订阅或某个套餐模板在某种客户端格式下的完整内容。
   // 走的是订阅端点同一个 renderSub，这里看到的就是客户端拿到的。
   if (p === '/api/preview') {
-    const prof = (await loadProfiles()).find(x => x.id === (url.searchParams.get('pf') || ''))
-    if (!prof) return json({ ok: false, msg: '订阅不存在' }, 404)
+    const roleId = url.searchParams.get('role') || ''
+    let prof = null
+    if (roleId) {
+      const rl = (await loadRoles()).find(x => x.id === roleId)
+      if (!rl) return json({ ok: false, msg: '套餐模板不存在' }, 404)
+      prof = resolveProfileView({ id: 'role:' + rl.id, name: rl.name, enabled: true, roleId: rl.id }, [rl])
+    } else {
+      if (isManagedProfiles()) return json({ ok: false, msg: '托管模式下请按套餐模板（role）预览' }, 403)
+      prof = (await loadProfiles()).find(x => x.id === (url.searchParams.get('pf') || ''))
+      if (!prof) return json({ ok: false, msg: '订阅不存在' }, 404)
+    }
     const r = await renderSub(prof, detectFmt('', url.searchParams.get('fmt') || 'clash', ''), {}, event)
+    if (!r) return json({ ok: false, msg: '套餐视图解析失败' }, 400)
     return json({
       ok: true, fmt: r.fmt, body: r.body, bytes: enc.encode(r.body).length,
       usage: r.usage, nodes: r.nodes, policies: r.policies,
@@ -3063,7 +3539,12 @@ async function apiRoute(req, url, event) {
     const b = await req.json().catch(() => ({}))
     if (!String(b.q || '').trim()) return json({ ok: false, msg: '输入一个域名或 IP' }, 400)
     let prof = null
-    if (b.pf) {
+    if (b.role) {
+      const rl = (await loadRoles()).find(x => x.id === String(b.role))
+      if (!rl) return json({ ok: false, msg: '套餐模板不存在' }, 404)
+      prof = resolveProfileView({ id: 'role:' + rl.id, name: rl.name, enabled: true, roleId: rl.id }, [rl])
+    } else if (b.pf) {
+      if (isManagedProfiles()) return json({ ok: false, msg: '托管模式下请按套餐模板（role）测试' }, 403)
       prof = (await loadProfiles()).find(x => x.id === String(b.pf))
       if (!prof) return json({ ok: false, msg: '订阅不存在' }, 404)
     } else {
@@ -3072,6 +3553,7 @@ async function apiRoute(req, url, event) {
     }
     if (!matchHost(b.q)) return json({ ok: false, msg: '没认出主机名，输入域名、网址或 IP' }, 400)
     const r = await renderSub(prof, 'clash', {}, event)
+    if (!r) return json({ ok: false, msg: '套餐视图解析失败' }, 400)
     const m = matchRules(r.body, b.q)
     if (m.target) m.members = groupMembers(r.body, m.target)
     m.src = await ruleSource(m, prof)
@@ -3079,46 +3561,70 @@ async function apiRoute(req, url, event) {
   }
 
   // 备份与恢复。KV 里的配置没有别的副本，误删、误操作、换账号迁移都只能靠它。
-  // 登录凭据（auth:*）不进备份：备份文件流转到哪里都不该顺带交出后台。
+  // 登录凭据（auth:*）不进备份；托管模式下 profiles 由主控台管理且含全员凭据，也不进规则备份。
   if (p === '/api/backup') {
+    const managed = isManagedProfiles()
     const data = {}
-    for (const k of BACKUP_KEYS) { const v = await kvGet(k, null); if (v !== null) data[k] = v }
-    // 从没保存过的订阅不在 KV 里，它的 token 来自这次部署的 SETUP_TOKEN —— 换个账号恢复就对不上了。
-    // 订阅按实际生效的值导出，恢复后原来的地址照样能用
-    data.profiles = await loadProfiles()
+    for (const k of BACKUP_KEYS) {
+      if (managed && k === 'profiles') continue
+      const v = await kvGet(k, null)
+      if (v !== null) data[k] = v
+    }
+    if (!managed) {
+      // 从没保存过的订阅不在 KV 里，它的 token 来自这次部署的 SETUP_TOKEN —— 换个账号恢复就对不上了。
+      // 订阅按实际生效的值导出，恢复后原来的地址照样能用
+      data.profiles = await loadProfiles()
+    }
     // 一次性链接和粘贴导入的源只活在快照里，不带上的话恢复后就是空的
     const snaps = {}
     for (const u of (Array.isArray(data.upstreams) ? data.upstreams : [])) {
       const s = await kvGet('snap:' + u.id, null)
       if (s) snaps[u.id] = s
     }
-    return json({ ok: true, backup: { app: 'cf-sub-worker', version: 1, at: Date.now(), data, snaps } })
+    return json({ ok: true, backup: { app: 'cf-sub-worker', version: 1, at: Date.now(), managed, data, snaps } })
   }
   if (p === '/api/restore' && req.method === 'POST') {
+    const managed = isManagedProfiles()
     const b = await req.json().catch(() => ({}))
     const bk = b.backup
     if (!bk || bk.app !== 'cf-sub-worker' || !bk.data || typeof bk.data !== 'object') return json({ ok: false, msg: '这不是本服务导出的备份文件' }, 400)
     if (bk.version !== 1) return json({ ok: false, msg: `备份格式版本（${bk.version}）不认识，请用同一版本导出的文件` }, 400)
     const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v)
-    const shape = { settings: isObj, nodes: isObj, upstreams: Array.isArray, overrides: isObj, profiles: Array.isArray, policies: Array.isArray, lib: isObj, chains: Array.isArray, groups: Array.isArray }
+    const shape = { settings: isObj, nodes: isObj, upstreams: Array.isArray, overrides: isObj, profiles: Array.isArray, policies: Array.isArray, lib: isObj, chains: Array.isArray, groups: Array.isArray, roles: Array.isArray }
     for (const k of Object.keys(bk.data)) {
       // hasOwnProperty 而不是 shape[k]：键名是 __proto__、toString 时 shape[k] 会取到原型上的东西
       if (!Object.prototype.hasOwnProperty.call(shape, k)) return json({ ok: false, msg: `备份里有不认识的项「${k}」` }, 400)
       if (!shape[k](bk.data[k])) return json({ ok: false, msg: `备份里的「${k}」格式不对` }, 400)
     }
-    const profs = bk.data.profiles
-    // 没有订阅的备份一律不收：恢复会删掉现有订阅，所有客户端当场掉线
-    if (!profs || !profs.some(x => x && x.enabled !== false && /^[A-Za-z0-9_-]{16,64}$/.test(String(x.token || ''))))
-      return json({ ok: false, msg: '备份里没有一份可用的订阅，恢复后所有客户端都会掉线' }, 400)
+    if (managed) {
+      // 托管模式下严禁覆盖线上 profiles，且必须校验所有在线成员引用的 roleId 在待恢复的 roles 里全部存在，
+      // 防止恢复旧备份导致全公司 403 断网。
+      const liveProfs = await loadProfiles()
+      const neededRoles = [...new Set(liveProfs.map(x => x && x.roleId).filter(Boolean))]
+      if (neededRoles.length) {
+        const nextRoles = Array.isArray(bk.data.roles) ? bk.data.roles : []
+        const nextIds = new Set(nextRoles.map(r => r && r.id).filter(Boolean))
+        const missing = neededRoles.filter(id => !nextIds.has(id))
+        if (missing.length) {
+          return json({ ok: false, msg: `备份缺少当前在线成员仍在使用的套餐模板（${missing.join('、')}），恢复会导致员工断网，已拒绝` }, 400)
+        }
+      }
+    } else {
+      const profs = bk.data.profiles
+      // 没有订阅的备份一律不收：恢复会删掉现有订阅，所有客户端当场掉线
+      if (!profs || !profs.some(x => x && x.enabled !== false && /^[A-Za-z0-9_-]{16,64}$/.test(String(x.token || ''))))
+        return json({ ok: false, msg: '备份里没有一份可用的订阅，恢复后所有客户端都会掉线' }, 400)
+    }
     const snaps = Object.entries(isObj(bk.snaps) ? bk.snaps : {})
       .filter(([id, v]) => /^[\w-]{1,32}$/.test(id) && isObj(v) && Array.isArray(v.nodes))
     // 以备份为准：备份里没有的项（当时用的是默认值）这边也删掉，恢复出来才是原样。
-    // KV 没有事务，中途写失败（比如当天写入额度用完）就把已经写的改回去，不留半新半旧的配置
+    // 托管模式下跳过 profiles 键，保持主控台同步结果不变。
+    const keysToRestore = managed ? BACKUP_KEYS.filter(k => k !== 'profiles') : BACKUP_KEYS
     const before = {}
-    for (const k of BACKUP_KEYS) before[k] = await kvGet(k, null)
+    for (const k of keysToRestore) before[k] = await kvGet(k, null)
     const done = []
     try {
-      for (const k of BACKUP_KEYS) {
+      for (const k of keysToRestore) {
         if (k in bk.data) await kvPut(k, bk.data[k]); else await CONF.delete(k)
         done.push(k)
       }
@@ -3147,7 +3653,7 @@ async function apiRoute(req, url, event) {
       // 内置集合删的只是 KV 里的改动，等于恢复内置；自定义集合是真删，
       // 被策略引用着就不能删 —— 否则那条策略悄悄少了一批域名，没人会发现
       if (!PRESETS[b.key]) {
-        const refs = libRefs(await loadPolicies(), await loadProfiles())[b.key] || []
+        const refs = libRefs(await loadPolicies(), isManagedProfiles() ? [] : await loadProfiles(), await loadRoles())[b.key] || []
         if (refs.length) return json({ ok: false, msg: `还有策略在引用它：${refs.slice(0, 3).join('、')}${refs.length > 3 ? ` 等 ${refs.length} 条` : ''}。先在这些策略里取消勾选` }, 400)
       }
       delete lib[b.key]
@@ -3326,6 +3832,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const FORCED = dl(SET.proxyDomains)
   const SELF = cleanDomain(SET.domain)
   const ownN = Object.values(own).map(n => n.name)
+  const openOwnN = Object.values(own).filter(n => !isRestrictedNode(n)).map(n => n.name)
   const upN = up.map(n => n.name)
   const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
@@ -3333,8 +3840,10 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const grps = resolveGroups(groups, own, [...ownN, ...upN, ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const grpNames = lbGrps.map(g => g.name)
+  const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name))
-  const allN = [...ownN, ...upN, ...ch.map(c => c.name)]
+  const openChN = ch.filter(c => !c.restricted).map(c => c.name)
+  const openAllN = [...openOwnN, ...upN, ...openChN]
   const act = (policies || []).filter(p => p.enabled !== false)
   // 策略组名就是规则目标，两处必须是同一个字符串；清洗后撞名的，后来者补序号
   const pName = new Map(), usedP = new Set(grpNames)
@@ -3450,7 +3959,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     return [
       `  - name: ${Y(pName.get(p))}`,
       `    type: select`,
-      `    proxies: [${q(policyMembers(p, t, allN, regionNames, grpNames))}]`
+      `    proxies: [${q(policyMembers(p, t, openAllN, regionNames, openGrpNames))}]`
     ].join('\n')
   }).join('\n')
 
@@ -3577,12 +4086,12 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     `proxy-groups:`,
     `  - name: "🚀 节点选择"`,
     `    type: select`,
-    `    proxies: [${q([...ownN, ...grpNames, ...upN, ...ch.map(c => c.name), ...regionNames, 'DIRECT'])}]`,
-    // 一个节点都没有时不能生成：空的 url-test 组会让 mihomo 报 use or proxies missing
-    ...(autoOn && allN.length ? [
+    `    proxies: [${q([...openOwnN, ...openGrpNames, ...upN, ...openChN, ...regionNames, 'DIRECT'])}]`,
+    // 一个非受限节点都没有时不能生成：空的 url-test 组会让 mihomo 报 use or proxies missing
+    ...(autoOn && openAllN.length ? [
       `  - name: "♻️ 自动选择"`,
       `    type: url-test`,
-      `    proxies: [${q(allN)}]`,
+      `    proxies: [${q(openAllN)}]`,
       `    url: http://www.gstatic.com/generate_204`,
       `    interval: ${autoIv}`,
       `    tolerance: 50`,
@@ -3943,6 +4452,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   const ownOut = [], ownKept = {}
   for (const [k, n] of Object.entries(own || {})) { const o = ownToSB(n); if (o) { ownOut.push(o); ownKept[k] = n } }
   const ownN = Object.values(ownKept).map(n => n.name)
+  const openOwnN = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
   const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
@@ -3951,18 +4461,20 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   const grps = resolveGroups(groups, ownKept, [...ownN, ...upOut.map(o => o.tag), ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const grpNames = lbGrps.map(g => g.name)
+  const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   // 链式 outbound：复制落地节点的 outbound，改 tag，加 detour 指向中转。
   // 落地本身转不出 outbound（协议不认识）时整条链跳过，绝不留悬空引用。
-  const chOut = []
+  const chOut = [], ch = []
   for (const c of resolveChains(chains, pool || up, ownKept, liveKeys, grps)) {
     if (grpNames.includes(c.name)) continue
     const o = toSB({ ...c.land, name: c.name })
     if (!o) continue
     o.detour = c.via === 'DIRECT' ? 'direct-out' : c.via === 'REJECT' ? 'block-out' : c.via
     chOut.push(o)
+    ch.push({ id: c.id, name: o.tag, restricted: !!c.restricted })
   }
-  const ch = chOut.map(o => ({ id: (chains || []).find(x => x.name === o.tag)?.id, name: o.tag }))
-  const allN = [...ownN, ...upOut.map(o => o.tag), ...chOut.map(o => o.tag)]
+  const openChN = ch.filter(c => !c.restricted).map(c => c.name)
+  const openAllN = [...openOwnN, ...upOut.map(o => o.tag), ...openChN]
   const act = (policies || []).filter(p => p.enabled !== false)
 
   // Clash 里的 DIRECT / REJECT 在 sing-box 中是具名 outbound
@@ -3990,15 +4502,15 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
     outbounds: up.filter(n => n.region === r.key).map(n => n.name),
     url: 'http://www.gstatic.com/generate_204', interval: '5m'
   }))
-  // 全局选择组：单节点优先，负载均衡组排在自有节点之后
-  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: [...ownN, ...grpNames, ...upOut.map(o => o.tag), ...chOut.map(o => o.tag), ...regionNames, 'direct-out'] })
+  // 全局选择组：单节点优先，负载均衡组排在自有节点之后（排除所有受限/家宽节点、组与链）
+  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: [...openOwnN, ...openGrpNames, ...upOut.map(o => o.tag), ...openChN, ...regionNames, 'direct-out'] })
 
   // 策略组
   act.forEach(p => {
     const t = resolveTargets(p, liveKeys, ownKept, ch, grps)
     outbounds.push({
       type: 'selector', tag: p.name,
-      outbounds: policyMembers(p, t, allN, regionNames, grpNames).map(mapTag)
+      outbounds: policyMembers(p, t, openAllN, regionNames, openGrpNames).map(mapTag)
     })
   })
 
@@ -4295,8 +4807,9 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const srGroups = (groups || []).map(g => g ? { ...g, name: srName(g.name) } : g)
   const grps = resolveGroups(srGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
-  const grpNames = lbGrps.map(g => g.name)
-  const allN = [...ownNames, ...upKept.map(n => n.name)]
+  const openOwnNames = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
+  const openAllN = [...openOwnNames, ...upKept.map(n => n.name)]
   const act = (policies || []).filter(p => p.enabled !== false)
 
   // Shadowrocket 的 dns-server 只认 IP / system。把 Clash 的 DoH URL 塞进去会让解析全挂，表现为「完全没网」。
@@ -4306,12 +4819,12 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const dnsServer = [...new Set(dnsIP.length ? dnsIP : ['223.5.5.5', '1.1.1.1', '8.8.8.8']), 'system'].join(', ')
 
   const srOutGroups = []
-  // 默认选中列表第一项。地区 url-test（尤其日本机场）经常超时，放首位会让整机没网。
-  // 单节点（自有节点）优先排首位，负载均衡节点组排在自有节点之后，DIRECT 保底，机场地区组放后面。
-  const selectMembers = [...ownNames, ...grpNames, 'DIRECT', ...regionNames, ...upKept.map(n => n.name)].filter((x, i, a) => x && a.indexOf(x) === i)
+  // 默认选中列表第一项。单节点（非受限自有节点）优先排首位，负载均衡组排在自有节点之后，机场放其后，DIRECT 放末尾保底
+  // （避免无非受限自有节点时默认选中 DIRECT 导致整机直连断网）。
+  const selectMembers = [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...regionNames, 'DIRECT'].filter((x, i, a) => x && a.indexOf(x) === i)
   srOutGroups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
-  if (autoOn && allN.length) {
-    srOutGroups.push(`♻️ 自动选择 = url-test, ${allN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
+  if (autoOn && openAllN.length) {
+    srOutGroups.push(`♻️ 自动选择 = url-test, ${openAllN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
   }
   for (const g of lbGrps) {
     srOutGroups.push(`${g.name} = url-test, ${g.members.join(', ')}, url=${g.url}, interval=${g.interval}`)
@@ -4516,14 +5029,18 @@ function shareLink(n) {
 
 function genShare(up, ownCfg, st) {
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
-  const own = Object.values(ownCfg || {}).map(o => ({ name: o.name, own: true, o: { ...o, s: o.s } }))
+  // base64 分享列表没有分流规则，跳过所有受限/家宽节点避免全流量走家宽
+  const own = Object.values(ownCfg || {}).filter(o => !isRestrictedNode(o)).map(o => ({ name: o.name, own: true, o: { ...o, s: o.s } }))
   const links = [...own, ...up].map(shareLink).filter(Boolean)
   return b64utf8(links.join('\n'))
 }
 
 // ---------- 管理端页面 ----------
 
-function adminHTML(authed, inited, needToken) {
+function adminHTML(authed, inited, needToken, opts) {
+  const managed = !!(opts && opts.managed)
+  const embed = !!(opts && opts.embed)
+  const eo = (opts && opts.embedOrigin) ? String(opts.embedOrigin) : ''
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -4572,6 +5089,10 @@ document.documentElement.dataset.theme=d?'dark':'light'})()
 ::selection{background:var(--sel);color:var(--acc)}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{background:var(--bg);color:var(--tx);font:15px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;padding:34px max(24px,env(safe-area-inset-right)) 72px max(24px,env(safe-area-inset-left));min-height:100vh}
+body.embed{padding:14px max(18px,env(safe-area-inset-right)) 36px max(18px,env(safe-area-inset-left))}
+body.embed .wrap{max-width:none}
+body.embed .top{align-items:center;margin-bottom:0}
+body.embed .tabs{margin-top:10px}
 .wrap{max-width:880px;margin:0 auto}
 .ic{width:15px;height:15px;flex-shrink:0;stroke-width:2;display:block}
 .ic.s{width:13.5px;height:13.5px}
@@ -5029,7 +5550,7 @@ input.bad:focus,textarea.bad:focus{border-color:var(--warn);box-shadow:0 0 0 3.5
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
-</style></head><body>
+</style></head><body class="${embed ? 'embed' : ''}">
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
 <g id="i-copy" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M4.5 15.5A2.5 2.5 0 0 1 3 13.2V5.5A2.5 2.5 0 0 1 5.5 3h7.7a2.5 2.5 0 0 1 2.3 1.5"/></g>
@@ -5072,6 +5593,7 @@ input.bad:focus,textarea.bad:focus{border-color:var(--warn);box-shadow:0 0 0 3.5
 
 <script>
 const authed = ${authed}, inited = ${inited}, needToken = ${needToken !== false}
+const MANAGED = ${managed}, EMBED = ${embed}, EMBED_ORIGIN = ${JSON.stringify(eo)}
 const app = document.getElementById('app')
 const tsBox = document.getElementById('toasts')
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
@@ -5102,8 +5624,10 @@ const api = async (p, b) => {
   return { ok:false, msg:\`\${hint}（HTTP \${r.status}）\` }
 }
 const icon = (n, cls = '') => \`<svg class="ic \${cls}" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><use href="#i-\${n}"/></svg>\`
-let TAB = 'node', ST = null, POL = null, OWN = null, PRF = null, PF = '', SET = null, CH = null, GRP = null
-const TABS = [['node','节点'],['sub','订阅'],['pol','分流策略'],['lib','域名库'],['set','设置']]
+let TAB = 'node', ST = null, POL = null, OWN = null, PRF = null, ROL = null, PF = '', ROLE = '', SET = null, CH = null, GRP = null
+const TABS = MANAGED
+  ? [['node','节点'],['role','套餐模板'],['pol','分流策略'],['lib','域名库'],['set','设置']]
+  : [['node','节点'],['sub','订阅'],['pol','分流策略'],['lib','域名库'],['set','设置']]
 // 当前 tab 记在地址栏的 # 上：刷新不跳回首页，也能直接把某一页的地址发给自己
 const hashTab = () => { const h = location.hash.slice(1); return TABS.some(t => t[0] === h) ? h : '' }
 TAB = hashTab() || 'node'
@@ -5691,10 +6215,12 @@ function paintHeader(){
   let hdr = document.getElementById('hdr')
   if (!hdr) {
     app.innerHTML = \`<div id="hdr" class="anim">
-      <div class="top"><div class="brand"><div class="logo">\${icon('merge')}</div>
-        <div><h1>订阅聚合</h1><div class="lede">\${ledeHTML()}</div></div></div>
-        <span class="sp"><button class="ib tl" id="thm" onclick="cycleTheme()"></button>
-          <button class="ib tl" data-tip="退出登录" aria-label="退出登录" onclick="logout()">\${icon('out')}</button></span></div>
+      <div class="top">\${EMBED
+        ? \`<div class="lede">\${ledeHTML()}</div><span class="sp"><button class="ib tl" id="thm" onclick="cycleTheme()"></button></span>\`
+        : \`<div class="brand"><div class="logo">\${icon('merge')}</div>
+          <div><h1>订阅聚合</h1><div class="lede">\${ledeHTML()}</div></div></div>
+          <span class="sp"><button class="ib tl" id="thm" onclick="cycleTheme()"></button>
+            <button class="ib tl" data-tip="退出登录" aria-label="退出登录" onclick="logout()">\${icon('out')}</button></span>\`}</div>
       <nav class="tabs" role="tablist">\${TABS.map(([k,n]) =>
         \`<button class="tab \${TAB===k?'on':''}" role="tab" aria-selected="\${TAB===k}" data-t="\${k}" onclick="go('\${k}')">\${n}</button>\`).join('')}</nav>
     </div><div id="body"></div>\`
@@ -5761,6 +6287,10 @@ let EXPIRED = false
 function expired(){
   if (EXPIRED) return
   EXPIRED = true
+  if (EMBED && EMBED_ORIGIN && window.parent && window.parent !== window) {
+    try { window.parent.postMessage({ type: 'sub-embed-expired' }, EMBED_ORIGIN) } catch (e) {}
+    return
+  }
   modal({ title:'登录已过期', desc:'会话满 7 天，或者在别处改了密码、让其它设备下线了。重新登录后继续。', ok:'重新登录', noCancel:true })
     .then(() => location.reload())
 }
@@ -5776,18 +6306,23 @@ async function dash(skip){
   if ((TAB === 'node' || TAB === 'set') && !SET) jobs.push(api('/api/settings').then(r => { SET = r }))
   if (TAB === 'node' && !GRP) jobs.push(api('/api/groups').then(r => { GRP = r }))
   if (TAB === 'node' && !CH) jobs.push(api('/api/chains').then(r => { CH = r }))
-  if (TAB === 'sub' && !PRF) jobs.push(api('/api/profiles').then(r => { PRF = r }))
-  if ((TAB === 'pol' || TAB === 'lib') && !POL) jobs.push(api('/api/policies?pf=' + encodeURIComponent(PF)).then(r => { POL = r }))
+  if (!MANAGED) { if (TAB === 'sub' && !PRF) jobs.push(api('/api/profiles').then(r => { PRF = r })) }
+  if (MANAGED && TAB === 'role' && !ROL) jobs.push(api('/api/roles').then(r => { ROL = r }))
+  if ((TAB === 'pol' || TAB === 'lib') && !POL) {
+    const qs = MANAGED ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
+    jobs.push(api('/api/policies?' + qs).then(r => { POL = r }))
+  }
   if (jobs.length) await Promise.all(jobs)
   if (!ST || !ST.ok) { app.innerHTML = errHTML(ST); return }
-  // 正在编辑的那份订阅已经被删了（别的页面、别的标签页）：退回全局，不然之后每次保存都报「订阅不存在」
-  if (PF && POL && POL.ok && !(POL.profiles || []).some(x => x.id === PF)) { PF = ''; POL = null; return dash(skip) }
+  // 正在编辑的那份订阅/套餐已经被删了（别的页面、别的标签页）：退回全局，不然之后每次保存都报不存在
+  if (!MANAGED && PF && POL && POL.ok && !(POL.profiles || []).some(x => x.id === PF)) { PF = ''; POL = null; return dash(skip) }
+  if (MANAGED && ROLE && POL && POL.ok && !(POL.roles || []).some(x => x.id === ROLE)) { ROLE = ''; POL = null; return dash(skip) }
   // 策略改过之后，域名库页的「被几条策略引用」要重新算
   if (TAB === 'lib' && POL && POL.dirtyRefs) { POL = null; return dash(skip) }
 
   paintHeader()
   document.getElementById('body').innerHTML =
-    TAB === 'node' ? viewNode() : TAB === 'sub' ? viewSub() : TAB === 'pol' ? viewPol() : TAB === 'lib' ? viewLib() : viewSet()
+    TAB === 'node' ? viewNode() : TAB === 'role' ? viewRole() : TAB === 'sub' ? viewSub() : TAB === 'pol' ? viewPol() : TAB === 'lib' ? viewLib() : viewSet()
   if (TAB === 'node') { bindDrag('.uplist.src', '.up', persistUpOrder); if (NQ || NF !== 'all') filterNodes(NQ) }
   if (TAB === 'pol') {
     bindDrag('#pollist', '.pol', persistOrder)
@@ -5795,8 +6330,13 @@ async function dash(skip){
     if (sel) {
       bindSelect(document)
       sel.querySelectorAll('.selo').forEach(o => o.addEventListener('click', () => {
-        if (o.dataset.v === PF) return
-        PF = o.dataset.v; POL = null; dash(true)
+        if (MANAGED) {
+          if (o.dataset.v === ROLE) return
+          ROLE = o.dataset.v; POL = null; dash(true)
+        } else {
+          if (o.dataset.v === PF) return
+          PF = o.dataset.v; POL = null; dash(true)
+        }
       }))
     }
   }
@@ -5817,7 +6357,7 @@ window.go = t => {
   if (t === TAB) return
   TAB = t
   if (location.hash.slice(1) !== t) history.replaceState(null, '', '#' + t)
-  const need = (t === 'node' && (!OWN || !SET || !CH || !GRP)) || (t === 'sub' && !PRF) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
+  const need = (t === 'node' && (!OWN || !SET || !CH || !GRP)) || (!MANAGED && t === 'sub' && !PRF) || (MANAGED && t === 'role' && !ROL) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
   // tab 高亮立即切过去，让点击有即时反馈
   document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('on', b.dataset.t === t); b.setAttribute('aria-selected', b.dataset.t === t) })
   if (need) tabSkeleton()
@@ -5846,7 +6386,9 @@ function onboarding(){
     <div class="steps">
       \${step(hasDomain, '填写本站域名', '用于 DNS 与「访问本站不走代理」的规则', \`<button class="sm g" onclick="go('set');setTimeout(editSettings,350)">去填写</button>\`)}
       \${step(hasSrc, '添加节点来源', '机场订阅链接，或者自建节点，至少一样', \`<button class="sm" onclick="addUp()">\${icon('plus','s')}订阅源</button><button class="sm g" onclick="editOwn(null)">自建节点</button>\`)}
-      \${step(false, '把订阅地址导入客户端', '「订阅」页有复制、二维码与一键导入', \`<button class="sm g" onclick="go('sub')">去订阅页</button>\`)}
+      \${MANAGED
+        ? step(false, '配置套餐模板', '在「套餐模板」页配置不同成员组可见的节点与规则', \`<button class="sm g" onclick="go('role')">去套餐模板</button>\`)
+        : step(false, '把订阅地址导入客户端', '「订阅」页有复制、二维码与一键导入', \`<button class="sm g" onclick="go('sub')">去订阅页</button>\`)}
     </div></div>\`
 }
 function viewNode(){
@@ -5896,7 +6438,7 @@ function ownCardInner(){
   h += '<div class="uplist own">'
   h += Object.entries(ow).map(([k,n]) => \`<div class="up own">
       <span class="dot"></span>
-      <span class="nm">\${esc(n.name)}</span>
+      <span class="nm">\${esc(n.name)}\${n.restricted ? '<span class="tag warn" data-tip="仅允许严格策略命中，不进总选择和自动测速">受限</span>' : ''}\${n.credScope ? \`<span class="tag mute">\${esc(n.credScope === 'anytls_res' ? '个人家宽密' : '个人直出密')}</span>\` : ''}</span>
       <span class="tgt">\${protoName(n)}</span>
       <span class="u">\${esc(n.s)}:\${esc(String(n.p))}\${n.ports ? ' · 跳跃 ' + esc(n.ports) : ''}</span>
       <button class="ib" data-tip="复制分享链接" aria-label="复制分享链接" onclick="copyOwnLink(\${jsq(k)},this)">\${icon('link')}</button>
@@ -5919,7 +6461,7 @@ function chainCardInner(){
   h += '<div class="uplist chain">'
   h += cs.map(c => \`<div class="up chain \${c.enabled===false?'off':''}" data-id="\${esc(c.id)}">
       <span class="dot \${c.landGone?'bad':''}"></span>
-      <span class="nm">\${esc(c.name)}</span>
+      <span class="nm">\${esc(c.name)}\${c.restricted ? '<span class="tag warn">受限</span>' : ''}</span>
       <span class="u"><span class="hop">\${esc(c.viaName||'?')}</span><span class="arw">→</span><span class="hop \${c.landGone?'gone':''}">\${c.landGone?'落地节点已不存在':esc(c.landName)}</span></span>
       \${c.warn ? \`<span class="tgt hot" data-tip="\${esc(c.warn)}">协议存疑</span>\` : '<span></span>'}
       <button class="sw" data-on="\${c.enabled===false?0:1}" data-tip="\${c.enabled===false?'启用':'停用'}" role="switch" aria-checked="\${c.enabled!==false}" aria-label="启用这条链" onclick="chainAct('toggle',\${jsq(c.id)})"><i></i></button>
@@ -6121,6 +6663,49 @@ function profCard(x, i, o, c){
 }
 window.pickClient = k => { CLI = k; store.set('client', k); dash(true) }
 
+// ---------------- 套餐模板页（托管模式） ----------------
+function viewRole(){
+  if (!ROL || !ROL.ok) return errHTML(ROL)
+  const rs = ROL.roles || [], o = ROL.opts || {own:[],ups:[],regions:[],pols:[]}
+  const counts = ROL.memberCounts || {}, lostMap = ROL.lost || {}
+  const polSum = r => {
+    if (Array.isArray(r.policies)) return \`<b>专属策略 \${r.policies.length} 条</b>\`
+    const ex = Array.isArray(r.polsExclude) ? r.polsExclude : []
+    if (r.pols === 'all' && ex.length) {
+      const names = ex.map(id => (o.pols.find(x => x.v === id) || {}).label || id)
+      return \`全部全局策略（排除 \${esc(names.slice(0, 3).join('、'))}\${names.length > 3 ? \` 等 \${names.length} 条\` : ''}）\`
+    }
+    return sumOf(r.pols, o.pols, '策略') + '（继承全局）'
+  }
+  let h = \`<div class="card anim" style="animation-delay:.02s">
+    <div class="ttl">套餐模板<span class="sub">\${rs.length} 个</span><span class="sp">
+      <button class="sm" onclick="editRole(null)">\${icon('plus','s')}新建套餐</button></span></div>
+    <div class="desc">定义不同成员分组可见的自有节点、机场源、地区与分流策略。成员名单与订阅链接由主控台统一管理；在这里改套餐后，该套餐下所有成员刷新订阅自动生效。</div>
+    <div id="rolelist">\`
+  h += rs.map((r, i) => {
+    const cnt = counts[r.id] || 0
+    const lost = lostMap[r.id] || []
+    return \`<div class="prof" data-id="\${esc(r.id)}">
+      <div class="hdr">
+        <span class="nm">\${esc(r.name)}</span>
+        <span class="tag mute">\${esc(r.id)}</span>
+        <span class="tag mute">\${r.mode==='blacklist'?'黑名单':'白名单'}</span>
+        \${Array.isArray(r.policies) ? '<span class="tag">专属策略</span>' : ''}
+        <span class="tag ok">\${cnt} 位成员</span>
+        \${r.description ? \`<span class="note">\${esc(r.description)}</span>\` : ''}
+        <span class="acts">
+          <button class="ib" data-tip="预览配置内容" aria-label="预览配置内容" onclick="previewRole(\${i})">\${icon('eye')}</button>
+          <button class="ib" data-tip="编辑" aria-label="编辑" onclick="editRole(\${i})">\${icon('edit')}</button>
+          <button class="ib dl tl" data-tip="删除" aria-label="删除" onclick="delRole(\${i})">\${icon('trash')}</button></span>
+      </div>
+      <div class="sum" style="margin-top:8px">\${sumOf(r.own,o.own,'自有节点')} · \${sumOf(r.ups,o.ups,'机场')} · \${sumOf(r.regions,regionOpts(o),'地区')} · \${polSum(r)}</div>
+      \${lost.length ? \`<div class="seen warn">\${icon('warn','s')}<span>这个套餐不含\${lost.length > 1 ? '这些' : '这条'}严格策略指向的自建节点或节点组：\${lost.slice(0, 3).map(esc).join('、')}\${lost.length > 3 ? \` 等 \${lost.length} 条\` : ''}。目标缺失时会按策略设置拒绝连接或回落到「🚀 节点选择」</span></div>\` : ''}
+    </div>\`
+  }).join('') || blankHTML('server', '还没有套餐模板', '先建好套餐（如「基础套餐」「AI 套餐」），再到主控台为成员分配套餐。')
+  h += '</div></div>'
+  return h
+}
+
 // ---------------- 分流策略页 ----------------
 // 可选的分流目标。地区以 state 为准并入：策略接口只读节点缓存（切 tab 不该触发拉取），
 // 而首次打开、或刚增删过订阅源时缓存是空的 —— 那一刻所有地区目标都会被误报成「已不存在」
@@ -6155,30 +6740,32 @@ function polCount(p){
 function viewPol(){
   if (!POL || !POL.ok) return errHTML(POL)
   const ps = POL.policies || []
-  const pfs = POL.profiles || []
+  const scopes = MANAGED ? (POL.roles || []) : (POL.profiles || [])
+  const activeScope = MANAGED ? ROLE : PF
+  const scopeWord = MANAGED ? '套餐' : '订阅'
   // 目标被删除时按策略设置拒绝或回落，须在界面上点出来。
   const known = new Set(targetOpts().map(t => t.v))
   const polTargets = p => Array.isArray(p.target) ? (p.target.length ? p.target : ['all']) : [p.target || 'all']
   const broken = ps.filter(p => p.enabled !== false && polTargets(p).some(t => !known.has(t)))
-  const cur = pfs.find(x => x.id === PF)
+  const cur = scopes.find(x => x.id === activeScope)
   const inherit = POL.inherit !== false
-  const scopeOpts = [{v:'',label:'全局默认（新订阅的模板）'}, ...pfs.map(x => ({v:x.id, label:x.name + (x.own ? '（专属）' : '（继承）')}))]
+  const scopeOpts = [{v:'',label: MANAGED ? '全局默认（所有继承套餐共用）' : '全局默认（新订阅的模板）'}, ...scopes.map(x => ({v:x.id, label:x.name + (x.own ? '（专属）' : '（继承）')}))]
 
   let h = \`<div class="card anim" style="animation-delay:.02s">
-    <div class="ttl">分流策略\${PF && !inherit ? '<span class="tag" style="margin-left:0">专属</span>' : ''}<span class="sp">
+    <div class="ttl">分流策略\${activeScope && !inherit ? '<span class="tag" style="margin-left:0">专属</span>' : ''}<span class="sp">
       <button class="g sm" onclick="resetPol()">\${icon('undo','s')}恢复默认</button>
       <button class="sm" onclick="editPol(null)">\${icon('plus','s')}新建</button></span></div>
     <div class="row" style="flex-wrap:wrap;gap:8px 10px">
       <span class="lb" style="margin:0">编辑对象</span>
-      <div style="flex:1;min-width:200px;max-width:320px">\${selectHTML('pfsel', scopeOpts, PF)}</div>
-      \${PF ? (inherit
+      <div style="flex:1;min-width:200px;max-width:320px">\${selectHTML('pfsel', scopeOpts, activeScope)}</div>
+      \${activeScope ? (inherit
         ? \`<button class="g sm" onclick="detachPol()">改为专属配置</button>\`
         : \`<button class="g sm" onclick="inheritPol()">改回继承全局</button>\`) : ''}
     </div>
     <div class="hint" style="margin:8px 0 16px">\${
-      !PF ? '这是全局模板，改动会影响所有「继承」状态的订阅。'
+      !activeScope ? \`这是全局模板，改动会影响所有「继承」状态的\${scopeWord}。\`
       : inherit ? \`「\${esc(cur ? cur.name : '')}」当前继承全局策略，这里看到的是全局内容。要单独配置请点「改为专属配置」。\`
-      : \`「\${esc(cur ? cur.name : '')}」使用专属策略，与全局及其它订阅互不影响。\`
+      : \`「\${esc(cur ? cur.name : '')}」使用专属策略，与全局及其它\${scopeWord}互不影响。\`
     }</div>
     <div class="desc" style="margin-top:0">顺序即匹配优先级：靠上的先命中，命中后不再往下匹配 —— 更具体的策略要放在更宽泛的前面。拖动左侧手柄调整。</div>
     \${broken.length ? \`<div class="alert" style="margin:-4px 0 13px">\${icon('warn','s')}
@@ -6199,7 +6786,7 @@ function viewPol(){
     </div>\`).join('') || '<div class="empty">还没有策略</div>'
   h += \`</div></div>
   <div class="card anim" style="animation-delay:.06s">
-    <div class="ttl">规则测试<span class="sub">\${PF ? '按「' + esc(cur ? cur.name : '') + '」这份订阅' : '按全局策略'}</span></div>
+    <div class="ttl">规则测试<span class="sub">\${activeScope ? '按「' + esc(cur ? cur.name : '') + '」这个' + scopeWord : '按全局策略'}</span></div>
     <div class="desc">输入网址、域名或 IP，看它会命中哪条规则、从哪个出口出去。结果直接取自生成好的订阅，和客户端里的一致。</div>
     <div class="probe"><input id="mq" type="search" autocomplete="off" spellcheck="false" placeholder="如 chatgpt.com 或 https://www.youtube.com/watch?v=…" aria-label="要测试的网址">
       <button onclick="runMatch()">\${icon('play','s')}测试</button></div>
@@ -6275,25 +6862,27 @@ function viewSet(){
     <div class="uplist kv">
       <div class="up"><span class="nm">管理密码</span><span class="u w" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span>加盐哈希存储，连续输错 5 次锁定 15 分钟</span><button class="g xs" onclick="changePwd()">\${icon('lock','s')}修改密码</button></span></div>
-      <div class="up"><span class="nm">登录会话</span><span class="u w" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <span>每台设备登录后 7 天有效</span><button class="g xs" onclick="revokeOthers()">让其它设备下线</button><button class="g xs" onclick="logout()">\${icon('out','s')}退出登录</button></span></div>
+      \${EMBED ? '' : \`<div class="up"><span class="nm">登录会话</span><span class="u w" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span>每台设备登录后 7 天有效</span><button class="g xs" onclick="revokeOthers()">让其它设备下线</button><button class="g xs" onclick="logout()">\${icon('out','s')}退出登录</button></span></div>\`}
     </div>
   </div>
   <div class="card anim" style="animation-delay:.08s">
     <div class="ttl">备份与恢复</div>
-    <div class="desc">配置只存在这个 Worker 的 KV 里，没有别的副本。导出的文件包含全部配置和节点凭据（订阅 token、自建节点密钥），请妥善保管；登录密码不在其中。</div>
+    <div class="desc">\${MANAGED
+      ? '导出的文件包含全部节点、套餐模板与分流规则配置（不含主控台托管的成员名单与登录密码），恢复时也不会覆盖线上成员名单。'
+      : '配置只存在这个 Worker 的 KV 里，没有别的副本。导出的文件包含全部配置和节点凭据（订阅 token、自建节点密钥），请妥善保管；登录密码不在其中。'}</div>
     <div class="row" style="flex-wrap:wrap">
       <button class="g sm" onclick="exportBackup(this)">\${icon('dl','s')}导出备份</button>
       <button class="g sm" onclick="importBackup()">\${icon('ul','s')}从文件恢复</button>
     </div>
   </div>
-  <div class="card danger anim" style="animation-delay:.1s">
+  \${MANAGED ? '' : \`<div class="card danger anim" style="animation-delay:.1s">
     <div class="ttl" style="color:var(--warn)">危险操作</div>
     <div class="uplist kv">
       <div class="up"><span class="nm">重置订阅</span><span class="u w" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span>全部订阅被替换为一份默认订阅，现有地址立即失效</span><button class="dg xs" onclick="resetProf()">重置</button></span></div>
     </div>
-  </div>\`
+  </div>\`}\`
   return h
 }
 function dnsCardInner(){
@@ -6528,12 +7117,11 @@ function hlCode(t, f){
     return m ? m[1] + '<span class="k">' + m[2] + '</span>' + e.slice(m[1].length + m[2].length) : e
   }).join('\\n')
 }
-window.previewSub = i => {
-  const x = PRF.profiles[i]
+function openPreviewModal(title, queryParam){
   let fmt = client().k
   const cache = {}, pending = {}
   // 取一种格式并排好版，结果按格式缓存；同一格式同时只发一个请求
-  const fetchFmt = f => pending[f] || (pending[f] = api('/api/preview?pf=' + encodeURIComponent(x.id) + '&fmt=' + f).then(r => {
+  const fetchFmt = f => pending[f] || (pending[f] = api('/api/preview?' + queryParam + '&fmt=' + f).then(r => {
     if (!r.ok) { delete pending[f]; return { ok: false, msg: r.msg || '加载失败' } }
     let show = r.body, note = ''
     if (r.fmt === 'share') {
@@ -6553,20 +7141,19 @@ window.previewSub = i => {
     const my = ++seq
     let v = cache[fmt]
     if (!v) {
-      wrap.classList.add('busy')      // 旧内容留着，只在等得久时变淡（样式里有延迟）
+      wrap.classList.add('busy')
       v = await fetchFmt(fmt)
-      if (my !== seq) return          // 期间又切了格式：这份已经不是用户要看的了
+      if (my !== seq) return
       wrap.classList.remove('busy')
     }
     if (!v.ok) { pre.textContent = v.msg; pre.dataset.f = ''; return }
-    // 内容、统计、滚动位置在同一帧里换好，中间态不会被画出来
     pre.innerHTML = v.html
     pre.dataset.f = fmt
     pre.scrollTop = v.top; pre.scrollLeft = v.left
     st.innerHTML = v.stats
   }
   const cur = () => cache[fmt]
-  modal({ title: '预览 · ' + x.name, xl: true, ok: '关闭', noCancel: true,
+  modal({ title: '预览 · ' + title, xl: true, ok: '关闭', noCancel: true,
     desc: '客户端拉到的就是这份内容。里面是真实的节点密钥，截图外发前记得打码。',
     html: \`<div class="seg" id="pvf" style="align-self:flex-start">\${CLIENTS.map(z => \`<button type="button" data-f="\${z.k}" class="\${z.k===fmt?'on':''}">\${z.label}</button>\`).join('')}</div>
       <div class="stats pv" id="pvs"></div>
@@ -6574,11 +7161,9 @@ window.previewSub = i => {
         <span class="pvl">加载中…</span></div>\`,
     foot: \`<button class="g sm" id="pvcopy">\${icon('copy','s')}复制</button><button class="g sm" id="pvdl">\${icon('dl','s')}下载</button>\`,
     onMount: b => {
-      // 先把当前格式显示出来，再在后台把其余三种取好
       show(b).then(() => CLIENTS.forEach(c => fetchFmt(c.k)))
       b.querySelectorAll('#pvf button').forEach(btn => btn.onclick = () => {
         if (btn.dataset.f === fmt) return
-        // 记住离开时的滚动位置，切回来还在原处
         const pre = b.querySelector('#pvc')
         if (cur()) { cur().top = pre.scrollTop; cur().left = pre.scrollLeft }
         fmt = btn.dataset.f
@@ -6600,6 +7185,107 @@ window.previewSub = i => {
         setTimeout(() => URL.revokeObjectURL(a.href), 4000)
       }
     } })
+}
+window.previewSub = i => {
+  const x = PRF.profiles[i]
+  openPreviewModal(x.name, 'pf=' + encodeURIComponent(x.id))
+}
+window.previewRole = i => {
+  const r = ROL.roles[i]
+  openPreviewModal(r.name, 'role=' + encodeURIComponent(r.id))
+}
+window.delRole = async i => {
+  const r = ROL.roles[i]
+  if (!await modal({ title:'删除套餐模板', desc:\`「\${r.name}」将被删除。若仍有成员使用该套餐，系统会拦截删除。\`, ok:'删除', danger:true, onSubmit: async () => {
+    const res = await api('/api/roles', { act:'del', id: r.id })
+    return res.ok ? null : (res.msg || '删除失败')
+  } })) return
+  ROL = null; POL = null; toast('已删除'); dash(true)
+}
+window.editRole = async (i) => {
+  if (!ROL || !ROL.ok) return toast('套餐模板还没加载出来，刷新页面后再试', true)
+  const isNew = i === null
+  const o = ROL.opts || {own:[],ups:[],regions:[],pols:[]}
+  const x = isNew
+    ? { id:'', name:'', description:'', own:'all', ups:'all', regions:'all', pols:'all', polsExclude:[], policies:'inherit', mode:'whitelist' }
+    : JSON.parse(JSON.stringify(ROL.roles[i]))
+  const initPolMode = Array.isArray(x.policies) ? 'detached'
+    : (x.pols === 'all' && Array.isArray(x.polsExclude) && x.polsExclude.length) ? 'exclude'
+    : Array.isArray(x.pols) ? 'include' : 'all'
+  const html = \`
+    <div class="fg"><label class="lb" for="rid">套餐标识\${isNew ? '<span class="opt">英文/数字，如 member_basic</span>' : '<span class="opt">建好后不可改</span>'}</label>
+      <input id="rid" class="mono" value="\${esc(x.id)}" placeholder="member_basic" maxlength="32" \${isNew ? '' : 'disabled'} spellcheck="false"></div>
+    <div class="fg"><label class="lb" for="rnm">套餐名称</label>
+      <input id="rnm" value="\${esc(x.name)}" placeholder="如 基础套餐 / AI 套餐" maxlength="30"></div>
+    <div class="fg"><label class="lb" for="rds">说明<span class="opt">展示在员工页面，可留空</span></label>
+      <input id="rds" value="\${esc(x.description||'')}" placeholder="如 香港 + 美西直出 + 内网，不含家宽" maxlength="80"></div>
+    <div class="fg"><label class="lb">默认模式</label>
+      \${selectHTML('rmd', [{v:'whitelist',label:'白名单（没命中规则的走代理）'},{v:'blacklist',label:'黑名单（没命中规则的直连）'}], x.mode)}</div>
+    <div class="fg"><label class="lb">自有节点</label>\${chipsHTML('ro', o.own, x.own, '自有节点')}</div>
+    <div class="fg"><label class="lb">机场源</label>\${chipsHTML('ru', o.ups, x.ups, '机场源')}</div>
+    <div class="fg"><label class="lb">地区</label>\${chipsHTML('rr', regionOpts(o), x.regions, '地区')}</div>
+    <div class="fg"><label class="lb">分流策略</label>
+      \${Array.isArray(x.policies)
+        ? '<div class="hint" style="margin:0">该套餐当前使用<b style="color:var(--acc)">专属策略副本</b>，到「分流策略」页选中它即可单独编辑或改回继承全局。</div>'
+        : \`\${selectHTML('rpm', [
+            {v:'all',label:'继承全部全局策略（推荐，新增全局规则自动生效）'},
+            {v:'exclude',label:'继承全局，但排除指定策略（如基础套餐排除家宽 AI）'},
+            {v:'include',label:'仅勾选部分全局策略（白名单）'}
+          ], initPolMode)}
+          <div id="rpex" style="margin-top:8px" \${initPolMode==='exclude'?'':'hidden'}>
+            <div class="chips">\${o.pols.map(p => \`<button type="button" class="chip \${(x.polsExclude||[]).includes(p.v)?'on':''}" data-v="\${esc(p.v)}">\${esc(p.label)}</button>\`).join('')}</div>
+            <div class="hint">点亮要排除的策略；未点亮的全局策略全部自动继承。</div>
+          </div>
+          <div id="rpin" style="margin-top:8px" \${initPolMode==='include'?'':'hidden'}>
+            \${chipsHTML('rp', o.pols, Array.isArray(x.pols) ? x.pols : 'all', '策略')}
+          </div>
+          <div class="hint" style="margin-top:6px">如需完全独立的规则顺序或目标，保存后在「分流策略」页选中该套餐点「改为专属配置」。</div>\`
+      }</div>\`
+  const box = await modal({ title: isNew ? '新建套餐模板' : '编辑套餐模板', html, ok:'保存', wide:true, onMount: b => {
+    bindSelect(b); bindChips(b)
+    b.querySelectorAll('#rpex .chip').forEach(c => {
+      c.setAttribute('aria-pressed', c.classList.contains('on'))
+      c.onclick = () => { c.classList.toggle('on'); c.setAttribute('aria-pressed', c.classList.contains('on')) }
+    })
+    const pm = b.querySelector('#rpm')
+    if (pm) {
+      const syncPm = () => {
+        const v = selValue(pm)
+        b.querySelector('#rpex').hidden = v !== 'exclude'
+        b.querySelector('#rpin').hidden = v !== 'include'
+      }
+      ;(pm._pop || pm).querySelectorAll('.selo').forEach(o2 => o2.addEventListener('click', () => setTimeout(syncPm, 0)))
+    }
+  }, onSubmit: async b => {
+    const id = b.querySelector('#rid').value.trim()
+    const name = b.querySelector('#rnm').value.trim()
+    if (!name) return { msg:'请填写套餐名称', field:'rnm' }
+    if (isNew && id && !/^[a-zA-Z0-9_-]{2,32}$/.test(id)) return { msg:'套餐标识需为 2-32 位字母、数字、下划线或连字符', field:'rid' }
+    let pols = x.pols || 'all', polsExclude = x.polsExclude || []
+    const pm = b.querySelector('#rpm')
+    if (pm) {
+      const mode = selValue(pm)
+      if (mode === 'all') { pols = 'all'; polsExclude = [] }
+      else if (mode === 'exclude') { pols = 'all'; polsExclude = [...b.querySelectorAll('#rpex .chip.on')].map(c => c.dataset.v) }
+      else { pols = chipsValue(b.querySelector('#rp')); polsExclude = [] }
+    }
+    const r = await api('/api/roles', {
+      act: 'save',
+      id: isNew ? id : x.id,
+      name,
+      description: b.querySelector('#rds').value.trim(),
+      mode: selValue(b.querySelector('#rmd')),
+      own: chipsValue(b.querySelector('#ro')),
+      ups: chipsValue(b.querySelector('#ru')),
+      regions: chipsValue(b.querySelector('#rr')),
+      pols,
+      polsExclude
+    })
+    if (!r.ok) return { msg: r.msg || '保存失败', field: /标识/.test(r.msg || '') ? 'rid' : /名称|同名/.test(r.msg || '') ? 'rnm' : null }
+    return null
+  }})
+  if (!box) return
+  ROL = null; POL = null; toast(isNew ? '已新建套餐' : '已保存'); dash(true)
 }
 window.showHits = i => {
   const x = PRF.profiles[i]
@@ -6755,32 +7441,38 @@ async function persistUpOrder(){
   if (card) { card.innerHTML = nodeCardInner(); if (NQ || NF !== 'all') filterNodes(NQ) }
 }
 
+function polScopePayload(extra){
+  return MANAGED ? { role: ROLE, ...(extra || {}) } : { pf: PF, ...(extra || {}) }
+}
 async function savePol(msg){
-  const r = await api('/api/policies', { pf: PF, policies: POL.policies })
+  const r = await api('/api/policies', polScopePayload({ policies: POL.policies }))
   if (!r.ok) {
     toast(r.msg || '保存失败', true)
-    POL = await api('/api/policies?pf=' + encodeURIComponent(PF)); dash(true); return false
+    const qs = MANAGED ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
+    POL = await api('/api/policies?' + qs); dash(true); return false
   }
   POL.policies = r.policies
   if (r.inherit !== undefined) POL.inherit = r.inherit
   POL.dirtyRefs = true
-  PRF = null   // 档案的策略选项依赖它
+  PRF = null; ROL = null
   if (msg) toast(msg)
   dash(true)
   return true
 }
 
 window.detachPol = async () => {
-  if (!await modal({title:'改为专属配置', desc:'会把当前生效的策略复制一份给这个订阅，之后两边各改各的，互不影响。', ok:'改为专属'})) return
-  const r = await api('/api/policies', { pf: PF, act:'detach' })
+  const what = MANAGED ? '套餐' : '订阅'
+  if (!await modal({title:'改为专属配置', desc:\`会把当前生效的策略复制一份给这个\${what}，之后两边各改各的，互不影响。\`, ok:'改为专属'})) return
+  const r = await api('/api/policies', polScopePayload({ act:'detach' }))
   if (!r.ok) return toast(r.msg || '失败', true)
-  POL = null; PRF = null; toast('已改为专属配置'); dash(true)
+  POL = null; PRF = null; ROL = null; toast('已改为专属配置'); dash(true)
 }
 window.inheritPol = async () => {
-  if (!await modal({title:'改回继承全局', desc:'该订阅的专属策略将被丢弃，之后跟随全局配置变动。此操作不可撤销。', ok:'改回继承', danger:true})) return
-  const r = await api('/api/policies', { pf: PF, act:'inherit' })
+  const what = MANAGED ? '套餐' : '订阅'
+  if (!await modal({title:'改回继承全局', desc:\`该\${what}的专属策略将被丢弃，之后跟随全局配置变动。此操作不可撤销。\`, ok:'改回继承', danger:true})) return
+  const r = await api('/api/policies', polScopePayload({ act:'inherit' }))
   if (!r.ok) return toast(r.msg || '失败', true)
-  POL = null; PRF = null; toast('已改回继承'); dash(true)
+  POL = null; PRF = null; ROL = null; toast('已改回继承'); dash(true)
 }
 
 // 就地更新，不重渲染整页——否则整列表会重新播放入场动画，看起来像"跳一下"
@@ -6790,12 +7482,12 @@ function paintSwitch(row, on){
   setSw(row.querySelector('.sw'), on)
 }
 async function quietSave(){
-  const r = await api('/api/policies', { pf: PF, policies: POL.policies })
+  const r = await api('/api/policies', polScopePayload({ policies: POL.policies }))
   if (!r.ok) { toast(r.msg || '保存失败', true); POL = null; dash(true); return false }
   POL.policies = r.policies
   if (r.inherit !== undefined) POL.inherit = r.inherit
   POL.dirtyRefs = true
-  PRF = null
+  PRF = null; ROL = null
   return true
 }
 window.togglePol = async i => {
@@ -6812,11 +7504,11 @@ window.delPol = async i => {
   POL.policies.splice(i, 1); await savePol('已删除')
 }
 window.resetPol = async () => {
-  const who = PF ? '这个订阅的策略' : '全局策略'
+  const who = MANAGED ? (ROLE ? '这个套餐的策略' : '全局策略') : (PF ? '这个订阅的策略' : '全局策略')
   if (!await modal({title:'恢复默认策略', desc:who + '将被覆盖为内置默认值，此操作不可撤销。', ok:'恢复', danger:true})) return
-  const r = await api('/api/policies', { pf: PF, act:'reset' })
+  const r = await api('/api/policies', polScopePayload({ act:'reset' }))
   if (!r.ok) return toast(r.msg || '失败', true)
-  POL = null; PRF = null; toast('已恢复默认'); dash(true)
+  POL = null; PRF = null; ROL = null; toast('已恢复默认'); dash(true)
 }
 
 // 与 Worker 使用同一套校验，错误留在表单中，不先关闭弹窗丢失输入。
@@ -6918,7 +7610,7 @@ window.runMatch = async q => {
   const box = document.getElementById('mres')
   box.innerHTML = '<div class="mres"><div class="sk" style="width:62%;height:13px"></div><div style="height:9px"></div><div class="sk" style="width:40%;height:12px"></div></div>'
   const my = ++MSEQ
-  const r = await api('/api/match', { q: v, pf: PF })
+  const r = await api('/api/match', MANAGED ? { q: v, role: ROLE } : { q: v, pf: PF })
   if (my !== MSEQ || !document.body.contains(box)) return
   if (!r.ok) { box.innerHTML = errHTML(r); return }
   box.innerHTML = matchHTML(r)
@@ -7096,6 +7788,13 @@ window.editOwn = async (key) => {
         <div class="hint">正规证书（如 Let's Encrypt）保持默认校验；SNI 留空时用服务器地址。</div></div>
     </div>
     <div id="fa" hidden>
+      <div class="fg"><label class="lb">凭据模式<span class="opt">Phase 2 一人一密</span></label>
+        \${selectHTML('ocs', [
+          {v:'',label:'固定密码（默认，使用上方填写的密码）'},
+          {v:'anytls_std',label:'个人直出密码（anytls_std，由主控台按人下发）'},
+          {v:'anytls_res',label:'个人家宽密码（anytls_res，仅家宽套餐下发）'}
+        ], n.credScope || '')}
+        <div class="hint">启用一人一密后，订阅按成员自动替换为对应作用域密码；未配齐作用域密码时自动剔除节点，不回落共享密码。</div></div>
       <div class="fg"><label class="lb">连接池回收参数<span class="opt">可选，留空用默认 30 / 30 / 0</span></label>
         <div class="row">
           <input id="oaic" class="mono" inputmode="numeric" value="\${esc(n['idle-session-check-interval'] !== undefined ? String(n['idle-session-check-interval']) : '')}" placeholder="检查间隔 30">
@@ -7104,12 +7803,15 @@ window.editOwn = async (key) => {
         </div>
         <div class="hint">Clash / Mihomo 下的 <code>idle-session-check-interval</code>、<code>idle-session-timeout</code> 与 <code>min-idle-session</code>，留空使用默认值。</div></div>
     </div>
+    <div class="fg"><label class="lb">受限 / 家宽节点</label>
+      <div class="row"><button type="button" class="sw" id="ores" data-on="\${n.restricted?1:0}" aria-label="受限或家宽节点"><i></i></button>
+        <span class="hint" style="margin:0">开启后不会出现在「🚀 节点选择」「♻️ 自动选择」、非严格策略兜底及无规则分享链接里，只能由严格策略显式命中。</span></div></div>
     \${isNew ? '' : \`<div class="fg"><label class="lb">节点标识<span class="opt">自动生成，不可改</span></label>
       <input class="mono" value="\${esc(key || '')}" disabled>
       <div class="hint">分流策略在内部通过它指向这个节点，所以建好之后不能再变。</div></div>\`}\`
 
   const box = await modal({ title: isNew ? '添加自有节点' : '编辑自有节点', html, ok:'保存', wide:true, onMount: b => {
-    bindSelect(b)
+    bindSelect(b); bindSwitch(b)
     const sync = () => {
       const t = b.querySelector('#ot').dataset.v
       const ws = b.querySelector('#onet').dataset.v === 'ws'
@@ -7185,7 +7887,7 @@ window.editOwn = async (key) => {
     if (!/^\\d+$/.test(val('op')) || +val('op') < 1 || +val('op') > 65535) return { msg:'端口要是 1-65535 的数字', field:'op' }
     if (!val('ou')) return { msg: t === 'vless' ? '请填写 UUID' : '请填写密码', field:'ou' }
 
-    const np = { name: val('on'), type: t, s: val('os'), p: val('op'), u: val('ou'), sni: val('osni') }
+    const np = { name: val('on'), type: t, s: val('os'), p: val('op'), u: val('ou'), sni: val('osni'), restricted: b.querySelector('#ores').dataset.on === '1' }
     if (t === 'vless' && selValue(b.querySelector('#onet')) === 'ws') {
       np.net = 'ws'; np.flow = ''
       np.path = val('opath') || '/'
@@ -7203,6 +7905,8 @@ window.editOwn = async (key) => {
       np.flow = np.net === 'tcp' ? 'xtls-rprx-vision' : ''
     } else if (t === 'anytls') {
       np.ins = selValue(b.querySelector('#oins')) === '1'
+      const cs = selValue(b.querySelector('#ocs'))
+      if (cs) np.credScope = cs
       for (const [id2, key2] of [['oaic', 'idle-session-check-interval'], ['oait', 'idle-session-timeout'], ['oami', 'min-idle-session']]) {
         const s2 = val(id2)
         if (!s2) continue
@@ -7226,7 +7930,7 @@ window.editOwn = async (key) => {
     return null
   }})
   if (!box) return
-  POL = null; PRF = null; CH = null; GRP = null
+  POL = null; PRF = null; ROL = null; CH = null; GRP = null
   toast(isNew ? '已添加' : '已保存')
   dash(true)
 }
@@ -7241,7 +7945,7 @@ window.delOwn = async (key) => {
     const r = await api('/api/own', { own: next })
     return r.ok ? null : (r.msg || '删除失败')
   } })) return
-  OWN = null; POL = null; PRF = null; CH = null; GRP = null
+  OWN = null; POL = null; PRF = null; ROL = null; CH = null; GRP = null
   toast('已删除'); dash(true)
 }
 window.copyOwnLink = async (key, b) => {
@@ -7471,9 +8175,12 @@ window.editChain = async (id) => {
       <div class="hint">走它的线路出去。选组的话，组内节点挂了会自动换。</div></div>
     <div class="fg"><label class="lb">落地（出口 IP 是它）</label>
       \${selectHTML('co', lands.map(l => ({ v:l.v, label:l.label + (l.warn ? '  ⚠️' : '') })), c.out || lands[0].v)}
-      <div class="hint" id="cow"></div></div>\`
+      <div class="hint" id="cow"></div></div>
+    <div class="fg"><label class="lb">受限 / 家宽链</label>
+      <div class="row"><button type="button" class="sw" id="cres" data-on="\${c.restricted?1:0}" aria-label="受限链"><i></i></button>
+        <span class="hint" style="margin:0">开启后不进「🚀 节点选择」「♻️ 自动选择」和非严格策略兜底（中转节点若受限则自动传染）。</span></div></div>\`
   const box = await modal({ title: id ? '编辑链式代理' : '新建链式代理', html, ok:'保存', wide:true, onMount: b => {
-    bindSelect(b)
+    bindSelect(b); bindSwitch(b)
     // 落地协议不对就当场说，别等用户导进客户端连不上才发现
     const sync = () => {
       const v = selValue(b.querySelector('#co'))
@@ -7488,7 +8195,8 @@ window.editChain = async (id) => {
     const name = b.querySelector('#cn').value.trim()
     if (!name) return { msg:'给这条链起个名字 —— 它会直接成为客户端里的节点名', field:'cn' }
     const r = await api('/api/chains', { act:'save', id, name,
-      via: selValue(b.querySelector('#cv')), out: selValue(b.querySelector('#co')) })
+      via: selValue(b.querySelector('#cv')), out: selValue(b.querySelector('#co')),
+      restricted: b.querySelector('#cres').dataset.on === '1' })
     if (!r.ok) return { msg: r.msg || '保存失败', field: /同名|名字/.test(r.msg || '') ? 'cn' : null }
     return null
   }})
@@ -7544,14 +8252,16 @@ window.importBackup = () => {
     const d = bk.data
     const cnt = (v, u) => Array.isArray(v) ? v.length + ' ' + u : v && typeof v === 'object' ? Object.keys(v).length + ' ' + u : '默认'
     const rows = [['导出时间', bk.at ? new Date(bk.at).toLocaleString('zh-CN', {hour12:false}) : '未知'],
-      ['订阅源', cnt(d.upstreams, '个')], ['自有节点', cnt(d.nodes, '个')], ['节点组', cnt(d.groups, '个')], ['订阅', cnt(d.profiles, '份')],
+      ['订阅源', cnt(d.upstreams, '个')], ['自有节点', cnt(d.nodes, '个')], ['节点组', cnt(d.groups, '个')],
+      ...(d.roles ? [['套餐模板', cnt(d.roles, '个')]] : []),
+      ...(MANAGED ? [] : [['订阅', cnt(d.profiles, '份')]]),
       ['分流策略', Array.isArray(d.policies) ? d.policies.length + ' 条' : '默认'], ['自定义域名集', cnt(d.lib, '个')],
       ['链式代理', cnt(d.chains, '条')], ['订阅源快照', Object.keys(bk.snaps || {}).length + ' 份']]
     const html = \`<div class="uplist kv">\${rows.map(([k, v]) => \`<div class="up"><span class="nm">\${k}</span><span class="u w">\${esc(v)}</span></div>\`).join('')}</div>\`
     if (!await modal({ title:'从备份恢复', desc:'当前全部配置会被备份内容替换，此操作不可撤销。拿不准的话，先导出一份当前配置。', html, ok:'恢复', danger:true, wide:true,
       onSubmit: async () => { const r = await api('/api/restore', { backup: bk }); return r.ok ? null : (r.msg || '恢复失败') } })) return
     toast('已从备份恢复')
-    ST = POL = OWN = PRF = SET = CH = GRP = null
+    ST = POL = OWN = PRF = ROL = SET = CH = GRP = null
     dash()
   }
   inp.click()

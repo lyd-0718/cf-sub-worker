@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS}')
+  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS,loadRoles,resolveProfileView,isRestrictedNode,adminHeaders,internalRoute,loadProfiles}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -3870,6 +3870,282 @@ sec('92. 复审加固：组引用保护、单成员折叠、节点选择顺序�
   ok(rgBadUrl[0].url === T.DEFAULT_GROUP_URL, 'Minor: resolveGroups 对历史含逗号的脏 URL 自动回退为默认安全 URL')
 
   restore()
+}
+
+sec('93. 家宽/受限节点（restricted）全格式 8 处硬隔离与小火箭 DIRECT 排序')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes'])
+  const ownR = {
+    res1: { name: '美西-家宽1', type: 'anytls', s: 'res1.example.com', p: 8443, u: 'pass-res-1', sni: 'res1.example.com', restricted: true },
+    res2: { name: '美西-家宽2', type: 'anytls', s: 'res2.example.com', p: 8443, u: 'pass-res-2', sni: 'res2.example.com', restricted: true },
+    std1: { name: '美西-直出1', type: 'anytls', s: 'std1.example.com', p: 8443, u: 'pass-std-1', sni: 'std1.example.com' }
+  }
+  const grpsR = [
+    { id: 'res_lb', name: '⚖️ 家宽均衡', members: ['own:res1', 'own:res2'], strategy: 'consistent-hashing', url: 'http://www.gstatic.com/generate_204', interval: 180, enabled: true }
+  ]
+  const chainsR = [
+    { id: 'ch_res', name: '🔗 家宽链', via: 'own:res1', out: up[0].key, enabled: true },
+    { id: 'ch_open', name: '🔗 直出链', via: 'own:std1', out: up[0].key, enabled: true },
+    { id: 'ch_mark', name: '🔗 标记受限链', via: 'own:std1', out: up[0].key, enabled: true, restricted: true }
+  ]
+  const polsR = [
+    { id: 'openai', name: '🤖 OpenAI', target: 'grp:res_lb', strict: true, rejectMissing: true, enabled: true, presets: ['openai'], domains: [] },
+    { id: 'dev', name: '⚙️ 开发者', target: 'own:std1', strict: false, enabled: true, presets: ['dev'], domains: [] }
+  ]
+
+  // 1) aiPrimary 跳过排在第一位的受限节点，选用非受限自有节点
+  ok(T.aiPrimary(ownR) === '美西-直出1', 'aiPrimary 跳过受限家宽节点，选择非受限节点')
+  ok(T.aiPrimary({ res1: ownR.res1 }) === '🚀 节点选择', '全部自有节点受限时 aiPrimary 回退 🚀 节点选择')
+
+  // 2) Clash 输出隔离
+  const cl = yaml.load(T.genClash(false, up, polsR, LIB, ownR, SET, chainsR, up, grpsR))
+  const clSel = cl['proxy-groups'].find(g => g.name === '🚀 节点选择').proxies
+  const clAuto = cl['proxy-groups'].find(g => g.name === '♻️ 自动选择').proxies
+  const clDev = cl['proxy-groups'].find(g => g.name === '⚙️ 开发者').proxies
+  const clOai = cl['proxy-groups'].find(g => g.name === '🤖 OpenAI').proxies
+  ok(!clSel.includes('美西-家宽1') && !clSel.includes('美西-家宽2') && !clSel.includes('⚖️ 家宽均衡'), 'Clash: 🚀 节点选择 排除受限节点与受限负载均衡组')
+  ok(!clSel.includes('🔗 家宽链') && !clSel.includes('🔗 标记受限链') && clSel.includes('🔗 直出链'), 'Clash: 🚀 节点选择 排除受限链，保留非受限链')
+  ok(!clAuto.includes('美西-家宽1') && !clAuto.includes('🔗 家宽链') && !clAuto.includes('🔗 标记受限链') && clAuto.includes('美西-直出1'), 'Clash: ♻️ 自动选择 排除受限节点与受限链')
+  ok(!clDev.includes('美西-家宽1') && !clDev.includes('⚖️ 家宽均衡') && !clDev.includes('🔗 家宽链'), 'Clash: 非严格策略兜底排除受限节点、受限组与受限链')
+  ok(JSON.stringify(clOai) === '["⚖️ 家宽均衡"]', 'Clash: 严格策略显式指向受限组照常生效')
+  ok(clashRefs(cl).length === 0, 'Clash: 受限隔离后无悬空引用')
+
+  // 无机场 + 全受限自有节点（模拟 ?upstream=0）：不输出空 ♻️ 自动选择
+  const clOnlyRes = yaml.load(T.genClash(false, [], polsR, LIB, { res1: ownR.res1 }, SET, [], [], []))
+  ok(!clOnlyRes['proxy-groups'].some(g => g.name === '♻️ 自动选择'), 'Clash: 剔除受限节点后无可用节点时不生成空 ♻️ 自动选择')
+
+  // 3) sing-box 输出隔离
+  const sbText = T.genSB(up, polsR, LIB, ownR, SET, chainsR, up, grpsR)
+  const sb = JSON.parse(sbText)
+  const sbSel = sb.outbounds.find(o => o.tag === '🚀 节点选择').outbounds
+  const sbDev = sb.outbounds.find(o => o.tag === '⚙️ 开发者').outbounds
+  ok(!sbSel.includes('美西-家宽1') && !sbSel.includes('⚖️ 家宽均衡') && !sbSel.includes('🔗 家宽链') && !sbSel.includes('🔗 标记受限链'), 'sing-box: 🚀 节点选择 排除全部受限节点/组/链')
+  ok(!sbDev.includes('美西-家宽1') && !sbDev.includes('⚖️ 家宽均衡'), 'sing-box: 非严格策略排除受限节点与组')
+  ok(sb.dns.servers.find(s => s.tag === 'dns-remote').detour === '美西-直出1', 'sing-box: dns-remote detour 避开受限节点')
+  ok(sbOk('sing-box 受限隔离', sbText).length === 0, 'sing-box: 受限隔离后配置合法')
+
+  // 4) resolveChains 排除缺失 own 中转
+  const chainsFiltered = T.resolveChains(chainsR, up, { std1: ownR.std1 }, ['jp'], [])
+  ok(!chainsFiltered.some(c => c.id === 'ch_res') && chainsFiltered.some(c => c.id === 'ch_open'), 'resolveChains: via 自有节点被排除时不生成该链（绝不回落到节点选择）')
+
+  // 5) Shadowrocket 隔离 + 无非受限自有节点时不默认选中 DIRECT
+  const srOnlyRes = T.genSR(false, up, polsR, LIB, { res1: ownR.res1 }, SET, [], up, [])
+  const srSelLine = srOnlyRes.split('\n').find(l => l.startsWith('🚀 节点选择 ='))
+  const srSelItems = srSelLine.split(',').slice(1).map(s => s.trim())
+  ok(!srSelItems.includes('美西-家宽1'), 'Shadowrocket: 🚀 节点选择 排除受限节点')
+  ok(srSelItems[0] !== 'DIRECT' && srSelItems[srSelItems.length - 1] === 'DIRECT', 'Shadowrocket: 无非受限自有节点时首位为机场节点，DIRECT 排末尾不导致默认直连')
+
+  // 6) genShare 跳过受限节点
+  const shareRaw = Buffer.from(T.genShare([], ownR, SET), 'base64').toString('utf8')
+  ok(!shareRaw.includes('res1.example.com') && shareRaw.includes('std1.example.com'), 'genShare: 无规则分享链接跳过受限家宽节点')
+
+  // 7) API 禁止负载均衡组混编受限与普通节点
+  KV.nodes = JSON.stringify(ownR)
+  KV.groups = JSON.stringify([])
+  KV.policies = JSON.stringify([{ id: 'ai', name: 'AI', target: 'all', presets: [], domains: ['a.example.com'] }])
+  KV.profiles = JSON.stringify([{ id: 'm', name: '主', token: 'a'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' }])
+  let r = await call70('/api/groups', { act: 'save', name: '混编测试', members: ['own:res1', 'own:std1'] })
+  ok(r.status === 400 && /混编/.test(r.body.msg), '/api/groups 拒绝混编受限节点与普通节点')
+  r = await call70('/api/groups', { act: 'save', id: 'res_lb', name: '家宽组', members: ['own:res1', 'own:res2'] })
+  ok(r.status === 200, '/api/groups 允许纯受限节点组成负载均衡组')
+  // 反向：把组内一个受限节点改成非受限，/api/own 同样拦截混编
+  r = await call70('/api/own', { own: { ...ownR, res2: { ...ownR.res2, restricted: false } } })
+  ok(r.status === 400 && /混编/.test(r.body.msg), '/api/own 修改受限属性导致节点组混编时拦截保存')
+  restore()
+}
+
+sec('94. 套餐模板（roles）：CRUD、排除模式、独立自定义策略与引用保护')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes'])
+  const ownT = {
+    hk: { name: '香港-直出', type: 'anytls', s: 'hk.example.com', p: 8443, u: 'p-hk', sni: 'hk.example.com', credScope: 'anytls_std' },
+    res: { name: '美西-家宽', type: 'anytls', s: 'res.example.com', p: 8443, u: 'p-res', sni: 'res.example.com', restricted: true, credScope: 'anytls_res' }
+  }
+  KV.nodes = JSON.stringify(ownT)
+  KV.groups = JSON.stringify([])
+  KV.chains = JSON.stringify([])
+  KV.policies = JSON.stringify([
+    { id: 'openai', name: '🤖 OpenAI', target: 'own:res', strict: true, rejectMissing: true, enabled: true, presets: ['openai'], domains: [] },
+    { id: 'dev', name: '⚙️ 开发者', target: 'own:hk', strict: false, enabled: true, presets: ['dev'], domains: [] }
+  ])
+  delete KV.roles
+
+  let r = await call70('/api/roles', { act: 'save', id: 'member_basic', name: '基础套餐', description: '不含家宽', own: ['hk'], ups: [], regions: [], pols: 'all', polsExclude: ['openai'] })
+  ok(r.status === 200 && r.body.role.id === 'member_basic', '新建基础套餐成功')
+  r = await call70('/api/roles', { act: 'save', id: 'member_ai', name: 'AI 套餐', own: ['hk', 'res'], ups: [], regions: [], pols: 'all', polsExclude: [] })
+  ok(r.status === 200 && r.body.roles.length === 2, '新建 AI 套餐成功')
+  // 纯受限且无机场拒绝保存
+  r = await call70('/api/roles', { act: 'save', id: 'bad_res', name: '纯家宽', own: ['res'], ups: [], regions: [] })
+  ok(r.status === 400 && /受限/.test(r.body.msg), '只包含受限节点且无机场的套餐被拦截')
+
+  // 套餐支持 polsExclude（基础套餐自动排除 openai，不触发 strictLost）
+  const rolesNow = await T.loadRoles()
+  const viewBasic = T.resolveProfileView({ id: 'm1', name: '张三', token: 'b'.repeat(24), enabled: true, roleId: 'member_basic' }, rolesNow)
+  const appliedBasic = T.applyProfile(viewBasic, ownT, [], JSON.parse(KV.policies))
+  ok(appliedBasic.policies.length === 1 && appliedBasic.policies[0].id === 'dev', 'polsExclude 精确排除 openai 策略，保留 dev 策略')
+  ok(T.strictLost(viewBasic, JSON.parse(KV.policies), []).length === 0, '被 polsExclude 排除的严格策略不触发 strictLost 误报')
+
+  // 套餐支持独立自定义策略副本（detach / save / inherit）
+  r = await call70('/api/policies', { role: 'member_ai', act: 'detach' })
+  ok(r.status === 200 && r.body.inherit === false && r.body.policies.length === 2, '套餐支持 detach 为专属策略副本')
+  r = await call70('/api/policies', { role: 'member_ai', policies: [{ id: 'custom_ai', name: '🎯 专属AI', target: 'own:res', strict: true, presets: ['ai'], domains: ['custom.example.com'] }] })
+  ok(r.status === 200 && r.body.policies[0].name === '🎯 专属AI', '保存套餐专属策略成功')
+  // 套餐专属策略引用自有节点时（即使全局策略已不再引用），删除该自有节点仍会被拦住
+  KV.policies = JSON.stringify([{ id: 'dev', name: '⚙️ 开发者', target: 'own:hk', strict: false, enabled: true, presets: ['dev'], domains: [] }])
+  r = await call70('/api/own', { own: { hk: ownT.hk } })
+  ok(r.status === 400 && /套餐/.test(r.body.msg) && /res/.test(r.body.msg), '/api/own 拦截删除仍被套餐专属策略引用的自有节点')
+  r = await call70('/api/policies', { role: 'member_ai', act: 'inherit' })
+  ok(r.status === 200 && r.body.inherit === true, '套餐专属策略可改回继承全局')
+
+  // 有成员引用时禁止删除套餐
+  KV.profiles = JSON.stringify([{ id: 'm1', name: '张三', token: 'b'.repeat(24), enabled: true, roleId: 'member_basic' }])
+  r = await call70('/api/roles', { act: 'del', id: 'member_basic' })
+  ok(r.status === 400 && /1 位成员/.test(r.body.msg), '仍有成员使用的套餐模板禁止删除')
+  r = await call70('/api/roles', { act: 'del', id: 'member_ai' })
+  ok(r.status === 200 && r.body.roles.length === 1, '无人使用的套餐模板可正常删除')
+  restore()
+}
+
+sec('95. MANAGED_PROFILES=1 单真源强锁、防回退与恢复校验')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'cache:nodes', 'hits:m95'])
+  global.MANAGED_PROFILES = '1'
+  try {
+    KV.nodes = JSON.stringify({ hk: { name: '香港', type: 'anytls', s: 'hk.example.com', p: 8443, u: 'p-hk', sni: 'hk.example.com' } })
+    KV.roles = JSON.stringify([{ id: 'basic', name: '基础', own: ['hk'], ups: [], regions: [], pols: 'all', polsExclude: [], policies: 'inherit', mode: 'whitelist' }])
+    KV.profiles = JSON.stringify([{ id: 'm95', name: '李四', token: 'm'.repeat(24), enabled: true, roleId: 'basic' }])
+
+    // 1) GET/POST /api/profiles 与带 pf 的 /api/policies 均 403
+    ok((await call70('/api/profiles')).status === 403, '托管模式下 GET /api/profiles 返回 403')
+    ok((await call70('/api/profiles', { profiles: [] })).status === 403, '托管模式下 POST /api/profiles 返回 403')
+    ok((await call70('/api/policies', { pf: 'm95', act: 'detach' })).status === 403, '托管模式下按 pf 写策略返回 403')
+    ok((await call70('/api/preview?pf=m95')).status === 403, '托管模式下按 pf 预览返回 403')
+    ok((await call70('/api/preview?role=basic')).status === 200, '托管模式下按 role 预览返回 200')
+
+    // 2) 空 profiles 不回退 DEFAULT_PROFILES；无 roleId 遗留档案 fail-closed 返回 403
+    delete KV.profiles
+    ok((await T.loadProfiles()).length === 0, '托管模式下空 KV 不回退 DEFAULT_PROFILES（不复活 SETUP_TOKEN）')
+    KV.profiles = JSON.stringify([{ id: 'leg', name: '遗留', token: 'l'.repeat(24), enabled: true, own: 'all', ups: 'all', regions: 'all', pols: 'all' }])
+    const ev = { waitUntil () {} }
+    ok((await T.handle(new Request('https://x/sub?token=' + 'l'.repeat(24)), ev)).status === 403, '托管模式下无 roleId 的档案被 fail-closed 拒绝（403）')
+
+    // 3) 备份不含 profiles；恢复跳过 profiles 并拦截缺失在线 roleId 的旧备份
+    KV.profiles = JSON.stringify([{ id: 'm95', name: '李四', token: 'm'.repeat(24), enabled: true, roleId: 'basic' }])
+    const bkRes = await call70('/api/backup')
+    ok(bkRes.status === 200 && !('profiles' in bkRes.body.backup.data) && Array.isArray(bkRes.body.backup.data.roles), '托管模式下 /api/backup 不导出含全员凭据的 profiles，且包含 roles')
+    const badBk = JSON.parse(JSON.stringify(bkRes.body.backup))
+    badBk.data.roles = []
+    const rrBad = await call70('/api/restore', { backup: badBk })
+    ok(rrBad.status === 400 && /basic/.test(rrBad.body.msg), '托管模式下恢复缺失在线 roleId 的备份被拒绝（防全公司 403）')
+    const rrOk = await call70('/api/restore', { backup: bkRes.body.backup })
+    ok(rrOk.status === 200 && JSON.parse(KV.profiles)[0].id === 'm95', '托管模式下恢复合法规则备份成功且保留线上 profiles 不被覆盖')
+
+    // 4) HIT_DAY_MAX 在托管模式下收紧至 10 次/天保护 KV 配额
+    delete KV['hits:m95']
+    KV['hits:m95'] = JSON.stringify({ day: new Date().toISOString().slice(0, 10), writes: 10, list: [] })
+    await T.recordHit({ id: 'm95' }, new Request('https://x/sub', { headers: { 'User-Agent': 'Clash/1', 'CF-Connecting-IP': '198.51.100.8' } }), 'clash')
+    ok(JSON.parse(KV['hits:m95']).list.length === 0, '托管模式下单订阅每日拉取记录写入封顶 10 次')
+  } finally {
+    delete global.MANAGED_PROFILES
+    restore()
+  }
+}
+
+sec('96. /api/internal/* 内部同步接口、hits 迁移与 Phase 2 credScope 零回落')
+{
+  const restore = keep70([...T.BACKUP_KEYS, 'hits:old1', 'hits:mem1'])
+  global.SUB_SYNC_TOKEN = 'sync-secret-test-96-token'
+  global.MANAGED_PROFILES = '1'
+  try {
+    const syncCall = async (path, method, body) => {
+      const init = { method, headers: { Authorization: 'Bearer ' + global.SUB_SYNC_TOKEN } }
+      if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body) }
+      const r = await T.apiRoute(new Request('https://x' + path, init), new URL('https://x' + path), null)
+      return { status: r.status, body: await r.json() }
+    }
+    const badAuth = await T.apiRoute(new Request('https://x/api/internal/roles', { headers: { Authorization: 'Bearer wrong' } }), new URL('https://x/api/internal/roles'), null)
+    ok(badAuth.status === 401, '/api/internal/* 拒绝错误的内部同步密钥')
+
+    KV.nodes = JSON.stringify({
+      hk: { name: '香港-直出', type: 'anytls', s: 'hk.example.com', p: 8443, u: 'shared-std', sni: 'hk.example.com', credScope: 'anytls_std' },
+      res: { name: '美西-家宽', type: 'anytls', s: 'res.example.com', p: 8443, u: 'shared-res', sni: 'res.example.com', restricted: true, credScope: 'anytls_res' }
+    })
+    KV.roles = JSON.stringify([{ id: 'ai', name: 'AI 套餐', own: ['hk', 'res'], ups: [], regions: [], pols: 'all', polsExclude: [], policies: 'inherit', mode: 'whitelist' }])
+    KV.profiles = JSON.stringify([{ id: 'old1', name: '老用户', token: 'o'.repeat(24), enabled: true, roleId: 'ai' }])
+    KV['hits:old1'] = JSON.stringify({ day: '2026-12-06', writes: 1, list: [{ ua: 'Clash', ip: '203.0.113.5', at: 1000 }] })
+
+    const rRoles = await syncCall('/api/internal/roles', 'GET')
+    ok(rRoles.status === 200 && rRoles.body.roles[0].hasRestricted === true && rRoles.body.roles[0].memberCount === 1, 'GET /api/internal/roles 返回套餐列表、受限标记与人数')
+
+    // 空数组防误清保护
+    const rEmpty = await syncCall('/api/internal/profiles', 'PUT', { profiles: [] })
+    ok(rEmpty.status === 400 && /allowEmpty/.test(rEmpty.body.msg), 'PUT /api/internal/profiles 默认拒绝把非空成员表清空')
+
+    // 正常同步 + migrateHits 迁移旧拉取记录 + 校验 creds 零回落
+    const rSync = await syncCall('/api/internal/profiles', 'PUT', {
+      profiles: [{ id: 'mem1', name: '张三', token: 'z'.repeat(24), enabled: true, roleId: 'ai', creds: { std: 'user-std-pwd', res: '' } }],
+      migrateHits: { old1: 'mem1' }
+    })
+    ok(rSync.status === 200 && rSync.body.count === 1 && rSync.body.migratedHits === 1, 'PUT /api/internal/profiles 同步成功并无损迁移历史 hits')
+    ok(!KV['hits:old1'] && !!KV['hits:mem1'], '旧 ID hits 已清理且迁移到新 ID')
+    const rHit = await syncCall('/api/internal/hits?id=mem1', 'GET')
+    ok(rHit.status === 200 && rHit.body.hits.length === 1 && rHit.body.hits[0].ip === '203.0.113.5', 'GET /api/internal/hits?id=... 单成员查询命中')
+
+    // Phase 2 credScope 替换与零回落测试
+    const view = T.resolveProfileView(JSON.parse(KV.profiles)[0], JSON.parse(KV.roles))
+    const ap = T.applyProfile(view, JSON.parse(KV.nodes), [], [])
+    ok(ap.own.hk && ap.own.hk.u === 'user-std-pwd', 'credScope=anytls_std 替换为个人直出密码')
+    ok(!ap.own.res, 'credScope=anytls_res 在 creds.res 为空时直接剔除节点，绝不回落到共享密码 shared-res')
+  } finally {
+    delete global.SUB_SYNC_TOKEN
+    delete global.MANAGED_PROFILES
+    restore()
+  }
+}
+
+sec('97. EMBED_ORIGIN 动态安全头与无状态 HMAC SSO（防过期、防重放、内嵌 UI）')
+{
+  const restore = keep70(['auth:secret'])
+  global.SUB_SYNC_TOKEN = 'sso-secret-test-97-token'
+  global.EMBED_ORIGIN = 'https://prism.example.com'
+  global.MANAGED_PROFILES = '1'
+  try {
+    const hdr = T.adminHeaders()
+    ok(!('X-Frame-Options' in hdr) && hdr['Content-Security-Policy'].includes("frame-ancestors 'self' https://prism.example.com"), '配置 EMBED_ORIGIN 时放行指定父源 iframe 并移除 X-Frame-Options')
+
+    const exp = String(Date.now() + 20000)
+    const nonce = '1122334455667788'
+    const sig = await T.hmac(global.SUB_SYNC_TOKEN, `sso:${exp}:${nonce}`)
+    const ticket = `${exp}.${nonce}.${sig}`
+
+    const u = new URL('https://sub.example.com/admin/sso?ticket=' + encodeURIComponent(ticket))
+    const r1 = await T.adminRoute(new Request(u), u)
+    ok(r1.status === 302 && r1.headers.get('Location') === '/admin?embed=1' && /^sess=/.test(r1.headers.get('Set-Cookie') || ''), '有效 HMAC 票据 302 跳转 /admin?embed=1 并签发 sess Cookie')
+
+    // 同票据二次使用被防重放拦截
+    const r2 = await T.adminRoute(new Request(u), u)
+    ok(r2.status === 401, '同一 SSO 票据重放被拒绝（401）')
+
+    // 过期票据被拒
+    const expOld = String(Date.now() - 1000)
+    const sigOld = await T.hmac(global.SUB_SYNC_TOKEN, `sso:${expOld}:aabbccddeeff0011`)
+    const uOld = new URL(`https://sub.example.com/admin/sso?ticket=${expOld}.aabbccddeeff0011.${sigOld}`)
+    ok((await T.adminRoute(new Request(uOld), uOld)).status === 401, '过期 SSO 票据被拒绝（401）')
+
+    // 伪造签名被拒
+    const uBad = new URL(`https://sub.example.com/admin/sso?ticket=${exp}.ffeeddccbbaa9988.fakesig`)
+    ok((await T.adminRoute(new Request(uBad), uBad)).status === 401, '伪造签名 SSO 票据被拒绝（401）')
+
+    // 内嵌 + 托管 UI 静态检查
+    const uiEmbed = T.adminHTML(true, true, true, { managed: true, embed: true, embedOrigin: global.EMBED_ORIGIN })
+    ok(uiEmbed.includes('body class="embed"') && uiEmbed.includes('const MANAGED = true, EMBED = true'), '内嵌托管模式正确注入 embed 类与客户端标志')
+    ok(uiEmbed.includes('sub-embed-expired') && uiEmbed.includes('function viewRole'), '内嵌模式包含会话过期通知与套餐模板视图')
+  } finally {
+    delete global.SUB_SYNC_TOKEN
+    delete global.EMBED_ORIGIN
+    delete global.MANAGED_PROFILES
+    restore()
+  }
 }
 
 console.log(`\n${'='.repeat(46)}\n通过 ${pass} · 失败 ${fail}\n${'='.repeat(46)}`)
