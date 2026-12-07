@@ -5593,7 +5593,7 @@ input.bad:focus,textarea.bad:focus{border-color:var(--warn);box-shadow:0 0 0 3.5
 
 <script>
 const authed = ${authed}, inited = ${inited}, needToken = ${needToken !== false}
-const MANAGED = ${managed}, EMBED = ${embed}, EMBED_ORIGIN = ${JSON.stringify(eo)}
+const MANAGED = ${managed}, EMBED = ${embed}, EMBED_ORIGIN = ${JSON.stringify(eo)}, USE_ROLES = MANAGED || EMBED
 const app = document.getElementById('app')
 const tsBox = document.getElementById('toasts')
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
@@ -5627,7 +5627,9 @@ const icon = (n, cls = '') => \`<svg class="ic \${cls}" viewBox="0 0 24 24" stro
 let TAB = 'node', ST = null, POL = null, OWN = null, PRF = null, ROL = null, PF = '', ROLE = '', SET = null, CH = null, GRP = null
 const TABS = MANAGED
   ? [['node','节点'],['role','套餐模板'],['pol','分流策略'],['lib','域名库'],['set','设置']]
-  : [['node','节点'],['sub','订阅'],['pol','分流策略'],['lib','域名库'],['set','设置']]
+  : EMBED
+    ? [['node','节点'],['role','套餐模板'],['sub','旧订阅（迁移参考）'],['pol','分流策略'],['lib','域名库'],['set','设置']]
+    : [['node','节点'],['sub','订阅'],['pol','分流策略'],['lib','域名库'],['set','设置']]
 // 当前 tab 记在地址栏的 # 上：刷新不跳回首页，也能直接把某一页的地址发给自己
 const hashTab = () => { const h = location.hash.slice(1); return TABS.some(t => t[0] === h) ? h : '' }
 TAB = hashTab() || 'node'
@@ -6307,16 +6309,16 @@ async function dash(skip){
   if (TAB === 'node' && !GRP) jobs.push(api('/api/groups').then(r => { GRP = r }))
   if (TAB === 'node' && !CH) jobs.push(api('/api/chains').then(r => { CH = r }))
   if (!MANAGED) { if (TAB === 'sub' && !PRF) jobs.push(api('/api/profiles').then(r => { PRF = r })) }
-  if (MANAGED && TAB === 'role' && !ROL) jobs.push(api('/api/roles').then(r => { ROL = r }))
+  if (USE_ROLES && TAB === 'role' && !ROL) jobs.push(api('/api/roles').then(r => { ROL = r }))
   if ((TAB === 'pol' || TAB === 'lib') && !POL) {
-    const qs = MANAGED ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
+    const qs = USE_ROLES ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
     jobs.push(api('/api/policies?' + qs).then(r => { POL = r }))
   }
   if (jobs.length) await Promise.all(jobs)
   if (!ST || !ST.ok) { app.innerHTML = errHTML(ST); return }
   // 正在编辑的那份订阅/套餐已经被删了（别的页面、别的标签页）：退回全局，不然之后每次保存都报不存在
-  if (!MANAGED && PF && POL && POL.ok && !(POL.profiles || []).some(x => x.id === PF)) { PF = ''; POL = null; return dash(skip) }
-  if (MANAGED && ROLE && POL && POL.ok && !(POL.roles || []).some(x => x.id === ROLE)) { ROLE = ''; POL = null; return dash(skip) }
+  if (!USE_ROLES && PF && POL && POL.ok && !(POL.profiles || []).some(x => x.id === PF)) { PF = ''; POL = null; return dash(skip) }
+  if (USE_ROLES && ROLE && POL && POL.ok && !(POL.roles || []).some(x => x.id === ROLE)) { ROLE = ''; POL = null; return dash(skip) }
   // 策略改过之后，域名库页的「被几条策略引用」要重新算
   if (TAB === 'lib' && POL && POL.dirtyRefs) { POL = null; return dash(skip) }
 
@@ -6330,7 +6332,7 @@ async function dash(skip){
     if (sel) {
       bindSelect(document)
       sel.querySelectorAll('.selo').forEach(o => o.addEventListener('click', () => {
-        if (MANAGED) {
+        if (USE_ROLES) {
           if (o.dataset.v === ROLE) return
           ROLE = o.dataset.v; POL = null; dash(true)
         } else {
@@ -6357,7 +6359,7 @@ window.go = t => {
   if (t === TAB) return
   TAB = t
   if (location.hash.slice(1) !== t) history.replaceState(null, '', '#' + t)
-  const need = (t === 'node' && (!OWN || !SET || !CH || !GRP)) || (!MANAGED && t === 'sub' && !PRF) || (MANAGED && t === 'role' && !ROL) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
+  const need = (t === 'node' && (!OWN || !SET || !CH || !GRP)) || (!MANAGED && t === 'sub' && !PRF) || (USE_ROLES && t === 'role' && !ROL) || ((t === 'pol' || t === 'lib') && !POL) || (t === 'set' && !SET)
   // tab 高亮立即切过去，让点击有即时反馈
   document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('on', b.dataset.t === t); b.setAttribute('aria-selected', b.dataset.t === t) })
   if (need) tabSkeleton()
@@ -6616,8 +6618,9 @@ function viewSub(){
   const ps = PRF.profiles || [], o = PRF.opts || {own:[],ups:[],regions:[],pols:[]}
   const c = client()
   let h = \`<div class="card anim" style="animation-delay:.02s">
-    <div class="ttl">订阅<span class="sub">\${ps.length} 份</span><span class="sp">
-      <button class="sm" onclick="editProf(null)">\${icon('plus','s')}新建</button></span></div>
+    <div class="ttl">\${EMBED ? '旧订阅（迁移参考）' : '订阅'}<span class="sub">\${ps.length} 份</span><span class="sp">
+      \${EMBED ? '' : \`<button class="sm" onclick="editProf(null)">\${icon('plus','s')}新建</button>\`}</span></div>
+    \${EMBED ? \`<div class="alert" style="margin:0 0 12px">\${icon('info','s')}<span>当前处于过渡期，以下为现有线上订阅（仅供核对参考，人员增删请到 Prism 左侧「团队与订阅」操作）。请先在「套餐模板」建好套餐，再去「团队与订阅」一键导入；上锁后此页会自动隐藏。</span></div>\` : ''}
     <div class="desc">每份订阅一个独立地址，可以分别挑选包含哪些节点、机场、地区和策略 —— 给不同设备、不同的人用不同的订阅，互不影响。</div>
     <div class="clientbar"><div class="seg" role="radiogroup" aria-label="客户端">\${CLIENTS.map(z =>
       \`<button type="button" role="radio" aria-checked="\${z.k===c.k}" class="\${z.k===c.k?'on':''}" onclick="pickClient('\${z.k}')">\${z.label}</button>\`).join('')}</div>
@@ -6740,16 +6743,16 @@ function polCount(p){
 function viewPol(){
   if (!POL || !POL.ok) return errHTML(POL)
   const ps = POL.policies || []
-  const scopes = MANAGED ? (POL.roles || []) : (POL.profiles || [])
-  const activeScope = MANAGED ? ROLE : PF
-  const scopeWord = MANAGED ? '套餐' : '订阅'
+  const scopes = USE_ROLES ? (POL.roles || []) : (POL.profiles || [])
+  const activeScope = USE_ROLES ? ROLE : PF
+  const scopeWord = USE_ROLES ? '套餐' : '订阅'
   // 目标被删除时按策略设置拒绝或回落，须在界面上点出来。
   const known = new Set(targetOpts().map(t => t.v))
   const polTargets = p => Array.isArray(p.target) ? (p.target.length ? p.target : ['all']) : [p.target || 'all']
   const broken = ps.filter(p => p.enabled !== false && polTargets(p).some(t => !known.has(t)))
   const cur = scopes.find(x => x.id === activeScope)
   const inherit = POL.inherit !== false
-  const scopeOpts = [{v:'',label: MANAGED ? '全局默认（所有继承套餐共用）' : '全局默认（新订阅的模板）'}, ...scopes.map(x => ({v:x.id, label:x.name + (x.own ? '（专属）' : '（继承）')}))]
+  const scopeOpts = [{v:'',label: USE_ROLES ? '全局默认（所有继承套餐共用）' : '全局默认（新订阅的模板）'}, ...scopes.map(x => ({v:x.id, label:x.name + (x.own ? '（专属）' : '（继承）')}))]
 
   let h = \`<div class="card anim" style="animation-delay:.02s">
     <div class="ttl">分流策略\${activeScope && !inherit ? '<span class="tag" style="margin-left:0">专属</span>' : ''}<span class="sp">
@@ -7442,13 +7445,13 @@ async function persistUpOrder(){
 }
 
 function polScopePayload(extra){
-  return MANAGED ? { role: ROLE, ...(extra || {}) } : { pf: PF, ...(extra || {}) }
+  return USE_ROLES ? { role: ROLE, ...(extra || {}) } : { pf: PF, ...(extra || {}) }
 }
 async function savePol(msg){
   const r = await api('/api/policies', polScopePayload({ policies: POL.policies }))
   if (!r.ok) {
     toast(r.msg || '保存失败', true)
-    const qs = MANAGED ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
+    const qs = USE_ROLES ? ('role=' + encodeURIComponent(ROLE)) : ('pf=' + encodeURIComponent(PF))
     POL = await api('/api/policies?' + qs); dash(true); return false
   }
   POL.policies = r.policies
@@ -7461,14 +7464,14 @@ async function savePol(msg){
 }
 
 window.detachPol = async () => {
-  const what = MANAGED ? '套餐' : '订阅'
+  const what = USE_ROLES ? '套餐' : '订阅'
   if (!await modal({title:'改为专属配置', desc:\`会把当前生效的策略复制一份给这个\${what}，之后两边各改各的，互不影响。\`, ok:'改为专属'})) return
   const r = await api('/api/policies', polScopePayload({ act:'detach' }))
   if (!r.ok) return toast(r.msg || '失败', true)
   POL = null; PRF = null; ROL = null; toast('已改为专属配置'); dash(true)
 }
 window.inheritPol = async () => {
-  const what = MANAGED ? '套餐' : '订阅'
+  const what = USE_ROLES ? '套餐' : '订阅'
   if (!await modal({title:'改回继承全局', desc:\`该\${what}的专属策略将被丢弃，之后跟随全局配置变动。此操作不可撤销。\`, ok:'改回继承', danger:true})) return
   const r = await api('/api/policies', polScopePayload({ act:'inherit' }))
   if (!r.ok) return toast(r.msg || '失败', true)
@@ -7504,7 +7507,7 @@ window.delPol = async i => {
   POL.policies.splice(i, 1); await savePol('已删除')
 }
 window.resetPol = async () => {
-  const who = MANAGED ? (ROLE ? '这个套餐的策略' : '全局策略') : (PF ? '这个订阅的策略' : '全局策略')
+  const who = USE_ROLES ? (ROLE ? '这个套餐的策略' : '全局策略') : (PF ? '这个订阅的策略' : '全局策略')
   if (!await modal({title:'恢复默认策略', desc:who + '将被覆盖为内置默认值，此操作不可撤销。', ok:'恢复', danger:true})) return
   const r = await api('/api/policies', polScopePayload({ act:'reset' }))
   if (!r.ok) return toast(r.msg || '失败', true)
@@ -7610,7 +7613,7 @@ window.runMatch = async q => {
   const box = document.getElementById('mres')
   box.innerHTML = '<div class="mres"><div class="sk" style="width:62%;height:13px"></div><div style="height:9px"></div><div class="sk" style="width:40%;height:12px"></div></div>'
   const my = ++MSEQ
-  const r = await api('/api/match', MANAGED ? { q: v, role: ROLE } : { q: v, pf: PF })
+  const r = await api('/api/match', USE_ROLES ? { q: v, role: ROLE } : { q: v, pf: PF })
   if (my !== MSEQ || !document.body.contains(box)) return
   if (!r.ok) { box.innerHTML = errHTML(r); return }
   box.innerHTML = matchHTML(r)
