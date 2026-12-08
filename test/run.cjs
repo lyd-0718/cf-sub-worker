@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS,loadRoles,resolveProfileView,isRestrictedNode,adminHeaders,internalRoute,loadProfiles}')
+  '\n;global.__t={genClash,genSB,genShare,genSurge,ownToSurge,airportToSurge,isNoRulesParam,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS,loadRoles,resolveProfileView,isRestrictedNode,adminHeaders,internalRoute,loadProfiles}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -4152,22 +4152,99 @@ sec('97. EMBED_ORIGIN 动态安全头与无状态 HMAC SSO（防过期、防重�
   }
 }
 
+sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
+{
+  // 1) 原先前置死代码块移回执行流
+  const polMt = { name: 'OpenAI', target: ['own:usV2', 'region:us'] }
+  const badMt = String(polMt.target).startsWith('own:') && !OWN[String(polMt.target).slice(4)]
+  ok(badMt === true, '多目标策略 targetList 回归前条件成立')
+  const refsMt = []
+  for (const tg of T.targetList(polMt)) {
+    if (String(tg).startsWith('own:')) refsMt.push(String(tg).slice(4))
+  }
+  ok(refsMt.length === 1 && refsMt[0] === 'usV2' && !!OWN[refsMt[0]], 'targetList 正确抽出多目标中的自有节点')
+
+  // 2) detectFmt 识别 Surge
+  ok(T.detectFmt('Surge/3000 CFNetwork/1496.0.7 Darwin/23.5.0', '') === 'surge', 'Surge UA 自动识别为 surge（不被 CFNetwork 抢走）')
+  ok(T.detectFmt('Mozilla/5.0', 'surge') === 'surge', 'fmt=surge → surge')
+  ok(T.detectFmt('Surge/3000', 'clash') === 'clash', '显式 fmt=clash 压过 Surge UA')
+
+  // 3) genSurge AnyTLS + VLESS 过滤 + 10.22 内网跳过 skip-proxy
+  const surgeOwn = {
+    at1: { name: '美西-AnyTLS', type: 'anytls', s: 'at.example.com', p: 443, u: 'pwd_std_1', sni: 'at.example.com', credScope: 'anytls_std' },
+    vl1: { name: '遗留-VLESS', type: 'vless', s: 'vl.example.com', p: 443, u: '11111111-1111-1111-1111-111111111111', sni: 'www.bing.com', pk: 'PUBKEYPLACEHOLDER00000000000000000000000000', sid: '0123abcd', net: 'tcp', flow: 'xtls-rprx-vision' }
+  }
+  const surgePols = [
+    { id: 'corp', name: '公司内网', target: ['own:at1'], strict: true, enabled: true, presets: [], domains: ['intranet.example.com', '10.22.17.179/32'], keywords: [], processes: [] },
+    { id: 'ai', name: 'AI 服务', target: ['own:at1'], strict: false, enabled: true, presets: ['openai'], domains: [], keywords: [], processes: ['ChatGPT'] }
+  ]
+  const sgText = T.genSurge(false, up, surgePols, LIB, surgeOwn, SET, [], up, [], { reqUrl: 'https://sub.example.com/sub?token=abc&fmt=surge' })
+  ok(sgText.startsWith('#!MANAGED-CONFIG https://sub.example.com/sub?token=abc&fmt=surge '), 'Surge 配置包含 MANAGED-CONFIG 托管头')
+  ok(sgText.includes('美西-AnyTLS = anytls, at.example.com, 443, password=pwd_std_1, sni=at.example.com, reuse=true'), 'Surge 正确生成 AnyTLS 节点语法')
+  ok(!sgText.includes('遗留-VLESS') && !/= vless,/.test(sgText), 'Surge 自动剔除不支持的 VLESS 自有与机场节点，零悬空引用')
+  ok(sgText.includes('PROCESS-NAME,ChatGPT,AI 服务'), 'Surge 保留 PROCESS-NAME 规则')
+  const skipLine = sgText.split('\n').find(l => l.startsWith('skip-proxy =')) || ''
+  ok(!skipLine.includes('10.0.0.0/8') && sgText.includes('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'), '存在 10.x 内网策略时从 skip-proxy 移出 10.0.0.0/8 并在策略规则后兜底直连')
+
+  // 4) &norules=1 全格式零规则 + 家宽强隔离 + 单次 roles KV 读取
+  const restore = keep70(['nodes', 'roles', 'profiles', 'policies', 'lib', 'settings', 'groups', 'chains', 'upstreams', 'cache:nodes'])
+  global.MANAGED_PROFILES = '1'
+  try {
+    KV.nodes = JSON.stringify({
+      std1: { name: '美西-标准', type: 'anytls', s: 'std.example.com', p: 443, u: 'shared-std', sni: 'std.example.com', credScope: 'anytls_std' },
+      res1: { name: '美西-家宽', type: 'anytls', s: 'res.example.com', p: 443, u: 'shared-res', sni: 'res.example.com', restricted: true, credScope: 'anytls_res' }
+    })
+    KV.roles = JSON.stringify([
+      { id: 'admin_full', name: '全量', own: 'all', ups: [], regions: [], pols: 'all', policies: 'inherit', mode: 'whitelist' }
+    ])
+    const tok98 = 'nr_token_' + 'x'.repeat(20)
+    KV.profiles = JSON.stringify([
+      { id: 'mem98', name: '高阶研发', token: tok98, enabled: true, roleId: 'admin_full', creds: { std: 'personal_std_secret', res: 'personal_res_secret' } }
+    ])
+    KV.policies = JSON.stringify(surgePols)
+    KV.settings = JSON.stringify(SET)
+    KV.groups = JSON.stringify([{ id: 'g_res', name: '⚖️ 家宽均衡', members: ['own:res1'], enabled: true }])
+
+    let roleReads = 0
+    const origGet = global.CONF.get
+    global.CONF.get = async (k, tp) => {
+      if (k === 'roles') roleReads++
+      return origGet(k, tp)
+    }
+    try {
+      const reqClash = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=clash&norules=1`, { headers: { 'User-Agent': 'ClashVerge/2.0' } })
+      const resClash = await T.handle(reqClash, null)
+      ok(resClash.status === 200 && roleReads === 1, `Clash norules=1 HTTP 200 且仅读取 1 次 roles KV（实际 ${roleReads}）`)
+      const cy98 = yaml.load(await resClash.text())
+      ok(cy98.proxies.length === 1 && cy98.proxies[0].name === '美西-标准' && cy98.proxies[0].password === 'personal_std_secret', 'Clash norules=1 保留个人直出密码并彻底剔除受限家宽节点')
+      ok(cy98['proxy-groups'].length === 1 && cy98['proxy-groups'][0].name === '🚀 节点选择', 'Clash norules=1 仅输出唯一总选择组')
+      ok(!cy98.rules.some(r => /GEOSITE|GEOIP|AI 服务|公司内网/.test(r)) && cy98.rules[cy98.rules.length - 1] === 'MATCH,🚀 节点选择', 'Clash norules=1 不含预设规则并直落 MATCH')
+
+      const reqSurge = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=surge&norules=1`, { headers: { 'User-Agent': 'Surge/3000' } })
+      const resSurge = await T.handle(reqSurge, null)
+      const sg98 = await resSurge.text()
+      ok(resSurge.status === 200 && sg98.includes('password=personal_std_secret') && !sg98.includes('美西-家宽'), 'Surge norules=1 下发个人直出密码且隐藏家宽节点')
+      ok(!sg98.includes('GEOIP,CN,DIRECT') && sg98.includes('FINAL,🚀 节点选择,dns-failed'), 'Surge norules=1 不含分流规则')
+      ok(/filename\*=UTF-8''.*\.conf$/.test(resSurge.headers.get('Content-Disposition') || ''), 'Surge 响应头带 .conf 后缀')
+
+      const reqSB = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=singbox&norules=1`)
+      const sb98 = JSON.parse(await (await T.handle(reqSB, null)).text())
+      ok(!sb98.outbounds.some(o => o.tag === '美西-家宽') && !sb98.route.rule_set, 'sing-box norules=1 隐藏家宽且不带远程 rule_set')
+
+      const reqSR = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=shadowrocket&norules=1`)
+      const sr98 = await (await T.handle(reqSR, null)).text()
+      ok(!sr98.includes('美西-家宽') && !sr98.includes('GEOIP,CN,DIRECT') && sr98.endsWith('FINAL,🚀 节点选择'), 'Shadowrocket norules=1 隐藏家宽且零分流')
+    } finally {
+      global.CONF.get = origGet
+    }
+  } finally {
+    delete global.MANAGED_PROFILES
+    restore()
+  }
+}
+
 console.log(`\n${'='.repeat(46)}\n通过 ${pass} · 失败 ${fail}\n${'='.repeat(46)}`)
 process.exit(fail ? 1 : 0)
 
 })()
-
-
-sec('targetList / own-node orphan (multi-target)')
-{
-  const pol = { name: 'OpenAI', target: ['own:usV2', 'region:us'] }
-  const bad = String(pol.target).startsWith('own:') && !OWN[String(pol.target).slice(4)]
-  ok(bad === true, '旧写法会对多目标策略误判悬空')
-  const refs = []
-  for (const tg of T.targetList(pol)) {
-    if (String(tg).startsWith('own:')) refs.push(String(tg).slice(4))
-  }
-  ok(refs.length === 1 && refs[0] === 'usV2', 'targetList 只抽出 own:usV2')
-  ok(!!OWN[refs[0]], '抽出的 key 在自有节点表里存在，不应拦保存')
-}
 

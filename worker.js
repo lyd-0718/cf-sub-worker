@@ -2116,26 +2116,34 @@ async function activeNodes(force, event) {
 
 // ---------- 请求入口 ----------
 
-// 显式 fmt 优先，否则按 UA 猜。sr/shadowrocket 下发原生 conf；v2rayN 仍走 Clash。
+// 显式 fmt 优先，否则按 UA 猜。sr/shadowrocket 与 surge 下发各自原生 conf；v2rayN 仍走 Clash。
 function detectFmt(ua, fmtParam, flagParam) {
   let fmt = String(fmtParam || '').toLowerCase().trim()
   if (!fmt) fmt = String(flagParam || '').toLowerCase().trim()
   const u = String(ua || '').toLowerCase()
   if (fmt === 'sr' || fmt === 'shadowrocket') return 'shadowrocket'
+  if (fmt === 'surge') return 'surge'
   if (fmt === 'v2rayn') return 'clash'
   if (fmt === 'base64' || fmt === 'v2ray' || fmt === 'link') return 'share'
   if (fmt === 'sing-box') fmt = 'singbox'
   if (fmt) return fmt
   if (u.includes('shadowrocket')) return 'shadowrocket'
+  if (u.includes('surge')) return 'surge'
   if (/singbox|sing-box/.test(u)) return 'singbox'
   // Shadowrocket（尤其 Mac 更新配置）经常只带 CFNetwork/Darwin，不带 App 名。
-  // 带 Mozilla 的是浏览器；Clash Verge / sing-box / v2rayN 有自己的 UA。
+  // 带 Mozilla 的是浏览器；Clash Verge / sing-box / v2rayN / Surge 有自己的 UA。
   if (u.includes('cfnetwork') && u.includes('darwin')
       && !u.includes('mozilla')
       && !/clash|verge|stash|sing-box|singbox|v2ray|surge/.test(u)) {
     return 'shadowrocket'
   }
   return 'clash'
+}
+
+function isNoRulesParam(url) {
+  const nr = String(url.searchParams.get('norules') || '').toLowerCase().trim()
+  const raw = String(url.searchParams.get('raw') || '').toLowerCase().trim()
+  return nr === '1' || nr === 'true' || raw === '1' || raw === 'true'
 }
 
 // 订阅里的机场用量合计：流量相加，到期取最早的一家。
@@ -2158,24 +2166,43 @@ function usageOf(prof, ups, meta) {
 // 各写一套的话，预览里看着对，客户端拿到的却是另一份，预览就没有意义了。
 async function renderSub(prof, fmt, opts, event) {
   opts = opts || {}
+  const norules = !!opts.norules
   // upstream=false：应急开关，只下发自有节点
   const d = opts.upstream === false ? { all: [], meta: {} } : await swrNodes(event)
   const up = (d.all || []).filter(n => !n.off)
   const [rawOwn, rawPol, lib, set, chains, groups, ups, roles] = await Promise.all([
-    loadOwn(), loadPolicies(), loadLib(), loadSettings(), loadChains(), loadGroups(), kvGet('upstreams', []), loadRoles()
+    loadOwn(),
+    norules ? Promise.resolve([]) : loadPolicies(),
+    norules ? Promise.resolve({}) : loadLib(),
+    loadSettings(),
+    loadChains(),
+    norules ? Promise.resolve([]) : loadGroups(),
+    kvGet('upstreams', []),
+    opts.roles ? Promise.resolve(opts.roles) : loadRoles()
   ])
   const view = prof && prof.roleId ? resolveProfileView(prof, roles) : prof
   if (!view) return null
   const f = applyProfile(view, rawOwn, up, rawPol.filter(p => p.enabled !== false))
+  if (norules) {
+    // 零规则模式：剥离所有预设策略并强制剔除受限/家宽节点，防止全局流量误穿家宽导致 4 倍计费
+    for (const k of Object.keys(f.own)) {
+      if (isRestrictedNode(f.own[k])) delete f.own[k]
+    }
+    f.policies = []
+  }
+  const useChains = norules ? (chains || []).filter(c => c && !isRestrictedNode(c)) : chains
+  const useGroups = norules ? [] : groups
   // URL 上的 mode 优先，其次用档案/套餐自己的设定
   const black = (opts.mode || view.mode || 'whitelist') === 'blacklist'
   const out = { fmt, usage: usageOf(view, ups, d.meta), ext: '', nodes: Object.keys(f.own).length + f.up.length, policies: f.policies.length }
-  // 链式节点是 Clash / sing-box 专有能力，分享链接格式里没有对应表达，
+  const genOpts = { norules, reqUrl: opts.reqUrl || '' }
+  // 链式节点是 Clash / sing-box / Surge 专有能力，分享链接格式里没有对应表达，
   // 只能整条略过 —— 硬塞一个落地节点进去会变成不带中转的直连，出口 IP 全变。
   if (fmt === 'share') return { ...out, body: genShare(f.up, f.own, set), type: 'text/plain; charset=utf-8' }
-  if (fmt === 'singbox') return { ...out, body: genSB(f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'application/json; charset=utf-8', ext: 'json' }
-  if (fmt === 'shadowrocket') return { ...out, body: genSR(black, f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'text/plain; charset=utf-8', ext: 'conf' }
-  return { ...out, fmt: 'clash', body: genClash(black, f.up, f.policies, lib, f.own, set, chains, up, groups), type: 'text/yaml; charset=utf-8', ext: 'yaml' }
+  if (fmt === 'singbox') return { ...out, body: genSB(f.up, f.policies, lib, f.own, set, useChains, up, useGroups, genOpts), type: 'application/json; charset=utf-8', ext: 'json' }
+  if (fmt === 'shadowrocket') return { ...out, body: genSR(black, f.up, f.policies, lib, f.own, set, useChains, up, useGroups, genOpts), type: 'text/plain; charset=utf-8', ext: 'conf' }
+  if (fmt === 'surge') return { ...out, body: genSurge(black, f.up, f.policies, lib, f.own, set, useChains, up, useGroups, genOpts), type: 'text/plain; charset=utf-8', ext: 'conf' }
+  return { ...out, fmt: 'clash', body: genClash(black, f.up, f.policies, lib, f.own, set, useChains, up, useGroups, genOpts), type: 'text/yaml; charset=utf-8', ext: 'yaml' }
 }
 
 // 谁在拉这份订阅。token 一旦外泄，这里会冒出不认识的 IP 或客户端 —— 管理端能看到。
@@ -2247,7 +2274,10 @@ async function handle(req, event) {
 
   const r = await renderSub(prof, fmt, {
     upstream: url.searchParams.get('upstream') !== '0',
-    mode: url.searchParams.get('mode') || ''
+    mode: url.searchParams.get('mode') || '',
+    norules: isNoRulesParam(url),
+    reqUrl: req.url,
+    roles
   }, event)
   if (!r) return new Response('x', { status: 403 })
   if (event && event.waitUntil) event.waitUntil(recordHit(prof, req, r.fmt).catch(() => {}))
@@ -2258,7 +2288,7 @@ async function handle(req, event) {
     'Cache-Control': 'no-cache',
     // 客户端拿这个头当配置名显示。不给的话它只能从 URL 路径猜，
     // 于是每一份订阅在客户端里都叫「sub」，多开几份根本分不出谁是谁。
-    'Content-Disposition': contentDisposition(prof.name, r.fmt === 'shadowrocket' ? 'conf' : '')
+    'Content-Disposition': contentDisposition(prof.name, (r.fmt === 'shadowrocket' || r.fmt === 'surge') ? 'conf' : '')
   }
   if (r.usage) h['Subscription-Userinfo'] = r.usage
   return new Response(r.body, { headers: h })
@@ -3514,17 +3544,21 @@ async function apiRoute(req, url, event) {
   // 走的是订阅端点同一个 renderSub，这里看到的就是客户端拿到的。
   if (p === '/api/preview') {
     const roleId = url.searchParams.get('role') || ''
-    let prof = null
+    let prof = null, cachedRoles = null
     if (roleId) {
-      const rl = (await loadRoles()).find(x => x.id === roleId)
+      cachedRoles = await loadRoles()
+      const rl = cachedRoles.find(x => x.id === roleId)
       if (!rl) return json({ ok: false, msg: '套餐模板不存在' }, 404)
-      prof = resolveProfileView({ id: 'role:' + rl.id, name: rl.name, enabled: true, roleId: rl.id }, [rl])
+      prof = resolveProfileView({ id: 'role:' + rl.id, name: rl.name, enabled: true, roleId: rl.id }, cachedRoles)
     } else {
       if (isManagedProfiles()) return json({ ok: false, msg: '托管模式下请按套餐模板（role）预览' }, 403)
       prof = (await loadProfiles()).find(x => x.id === (url.searchParams.get('pf') || ''))
       if (!prof) return json({ ok: false, msg: '订阅不存在' }, 404)
     }
-    const r = await renderSub(prof, detectFmt('', url.searchParams.get('fmt') || 'clash', ''), {}, event)
+    const r = await renderSub(prof, detectFmt('', url.searchParams.get('fmt') || 'clash', ''), {
+      norules: isNoRulesParam(url),
+      roles: cachedRoles || undefined
+    }, event)
     if (!r) return json({ ok: false, msg: '套餐视图解析失败' }, 400)
     return json({
       ok: true, fmt: r.fmt, body: r.body, bytes: enc.encode(r.body).length,
@@ -3822,30 +3856,31 @@ function requoteFlow(t) {
   return parts.length ? `{ ${parts.join(', ')} }` : '{}'
 }
 
-function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
+function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, opts) {
+  const norules = !!(opts && opts.norules)
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
   const Y = JSON.stringify
-  const autoOn = SET.autoSelect !== false
+  const autoOn = !norules && SET.autoSelect !== false
   const autoIv = (() => { const n = parseInt(SET.autoSelectInterval, 10); return Number.isFinite(n) && n >= 60 && n <= 86400 ? n : DEFAULT_AUTO_SELECT_INTERVAL })()
   // 站点设置里的域名同样要能安全地拼进规则行：拆开一行多个的、剥掉通配符前缀、丢掉不像域名的
   const dl = a => [...new Set((a || []).flatMap(splitDomains))]
-  const FORCED = dl(SET.proxyDomains)
-  const SELF = cleanDomain(SET.domain)
+  const FORCED = norules ? [] : dl(SET.proxyDomains)
+  const SELF = norules ? '' : cleanDomain(SET.domain)
   const ownN = Object.values(own).map(n => n.name)
   const openOwnN = Object.values(own).filter(n => !isRestrictedNode(n)).map(n => n.name)
   const upN = up.map(n => n.name)
-  const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
+  const liveR = norules ? [] : REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
-  const grps = resolveGroups(groups, own, [...ownN, ...upN, ...regionNames])
+  const grps = norules ? [] : resolveGroups(groups, own, [...ownN, ...upN, ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const grpNames = lbGrps.map(g => g.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
-  const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name))
+  const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name) && (!norules || !c.restricted))
   const openChN = ch.filter(c => !c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upN, ...openChN]
-  const act = (policies || []).filter(p => p.enabled !== false)
+  const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
   // 策略组名就是规则目标，两处必须是同一个字符串；清洗后撞名的，后来者补序号
   const pName = new Map(), usedP = new Set(grpNames)
   for (const p of act) {
@@ -3983,12 +4018,16 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     return rs.join('\n')
   }).filter(Boolean).join('\n')
 
-  const tail = blacklist
-    ? [`  - GEOSITE,cn,DIRECT`, `  - GEOIP,CN,DIRECT`, `  - MATCH,DIRECT`]
-    : [`  - GEOSITE,cn,DIRECT`, `  - GEOIP,CN,DIRECT`, `  - MATCH,🚀 节点选择`]
+  const tail = norules
+    ? [`  - MATCH,🚀 节点选择`]
+    : (blacklist
+      ? [`  - GEOSITE,cn,DIRECT`, `  - GEOIP,CN,DIRECT`, `  - MATCH,DIRECT`]
+      : [`  - GEOSITE,cn,DIRECT`, `  - GEOIP,CN,DIRECT`, `  - MATCH,🚀 节点选择`])
 
   return [
-    `# 订阅由 Cloudflare Worker 生成（${blacklist ? '黑名单模式' : '白名单模式'}）`,
+    norules
+      ? `# 订阅由 Cloudflare Worker 生成（仅节点 · 零规则）`
+      : `# 订阅由 Cloudflare Worker 生成（${blacklist ? '黑名单模式' : '白名单模式'}）`,
     `# 自有 ${ownN.length} 节点 / 机场 ${upN.length} 节点 / ${act.length} 条分流策略`,
     // 只留一个 mixed 端口。以前 port 与 socks-port 都是 7890，裸内核起 SOCKS 监听时 bind 失败
     `mixed-port: 7890`,
@@ -4112,7 +4151,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     // 同名的直连规则一并去掉：留着也永远匹配不到，只会让人以为它还在生效。
     ...FORCED.map(d => `  - DOMAIN-SUFFIX,${d},🚀 节点选择`),
     ...(SELF && !FORCED.includes(SELF) ? [`  - DOMAIN-SUFFIX,${SELF},DIRECT`] : []),
-    ...dl(SET.directDomains).filter(d => !FORCED.includes(d)).map(d => `  - DOMAIN-SUFFIX,${d},DIRECT`),
+    ...(norules ? [] : dl(SET.directDomains).filter(d => !FORCED.includes(d)).map(d => `  - DOMAIN-SUFFIX,${d},DIRECT`)),
     polRules,
     tail.join('\n')
   ].filter(x => x !== '').join('\n')
@@ -4438,7 +4477,8 @@ const sbRuleSet = (tag, repo) => ({
 
 // 目标 sing-box 1.12+（anytls 本身就要 1.12），兼容到 1.14：
 // DNS 用新格式、geoip/geosite 换规则集、嗅探与 DNS 劫持用规则动作、必须有 default_domain_resolver
-function genSB(up, policies, lib, own, st, chains, pool, groups) {
+function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
+  const norules = !!(opts && opts.norules)
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
   // 转不出 outbound 的节点必须在这里就整个剔掉，后面所有分组都基于过滤后的 up。
@@ -4454,12 +4494,12 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   for (const [k, n] of Object.entries(own || {})) { const o = ownToSB(n); if (o) { ownOut.push(o); ownKept[k] = n } }
   const ownN = Object.values(ownKept).map(n => n.name)
   const openOwnN = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
-  const liveR = REGIONS.filter(r => up.some(n => n.region === r.key))
+  const liveR = norules ? [] : REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
   // sing-box 原生不支持 load-balance：按可见且可转出 outbound 的自有节点过滤后，
   // 1 成员自动折叠为单节点，2 成员及以上兼容映射为 urltest（tolerance: 150ms）
-  const grps = resolveGroups(groups, ownKept, [...ownN, ...upOut.map(o => o.tag), ...regionNames])
+  const grps = norules ? [] : resolveGroups(groups, ownKept, [...ownN, ...upOut.map(o => o.tag), ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const grpNames = lbGrps.map(g => g.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
@@ -4468,6 +4508,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   const chOut = [], ch = []
   for (const c of resolveChains(chains, pool || up, ownKept, liveKeys, grps)) {
     if (grpNames.includes(c.name)) continue
+    if (norules && c.restricted) continue
     const o = toSB({ ...c.land, name: c.name })
     if (!o) continue
     o.detour = c.via === 'DIRECT' ? 'direct-out' : c.via === 'REJECT' ? 'block-out' : c.via
@@ -4476,7 +4517,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   }
   const openChN = ch.filter(c => !c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upOut.map(o => o.tag), ...openChN]
-  const act = (policies || []).filter(p => p.enabled !== false)
+  const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
 
   // Clash 里的 DIRECT / REJECT 在 sing-box 中是具名 outbound
   const mapTag = t => t === 'DIRECT' ? 'direct-out' : t === 'REJECT' ? 'block-out' : t
@@ -4516,12 +4557,16 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
   })
 
   const dl = a => [...new Set((a || []).flatMap(splitDomains))]
-  const SELF = cleanDomain(SET.domain)
-  const forced = dl(SET.proxyDomains)
-  const direct = [...(SELF ? [SELF] : []), ...dl(SET.directDomains)].filter(d => !forced.includes(d))
+  const SELF = norules ? '' : cleanDomain(SET.domain)
+  const forced = norules ? [] : dl(SET.proxyDomains)
+  const direct = norules ? [] : [...(SELF ? [SELF] : []), ...dl(SET.directDomains)].filter(d => !forced.includes(d))
   const directIPs = (SET.directIPs || []).filter(ip => /^(\d{1,3}\.){3}\d{1,3}$/.test(String(ip)))
-  const policyIPs = [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
-  const rules = [
+  const policyIPs = norules ? [] : [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
+  const rules = norules ? [
+    { action: 'sniff' },
+    { protocol: 'dns', action: 'hijack-dns' },
+    { ip_is_private: true, outbound: 'direct-out' }
+  ] : [
     // 入站上的 sniff 在 1.13 起报错。嗅探与 DNS 劫持都改成规则动作，必须排在最前：
     // 后面的域名规则要靠嗅探拿到域名，hijack-dns 要靠嗅探认出 DNS 流量
     { action: 'sniff' },
@@ -4535,22 +4580,24 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
       ], outbound: 'direct-out' }
     ] : [{ ip_is_private: true, outbound: 'direct-out' }])
   ]
-  // 与 Clash 那边一致：强制代理排在所有直连规则之前
-  if (forced.length) rules.push({ domain_suffix: forced, outbound: '🚀 节点选择' })
-  if (direct.length) rules.push({ domain_suffix: direct, outbound: 'direct-out' })
-  if (directIPs.length) rules.push({ ip_cidr: directIPs.map(x => x + '/32'), outbound: 'direct-out' })
-  act.forEach(p => {
-    const doms = policyDomains(p, lib)
-    if (doms.length) rules.push({ domain_suffix: doms, outbound: p.name })
-    const kw = (p.keywords || []).map(x => String(x).trim()).filter(Boolean)
-    if (kw.length) rules.push({ domain_keyword: kw, outbound: p.name })
-    const ps = (p.processes || []).map(x => String(x).trim()).filter(Boolean)
-    if (ps.length) rules.push({ process_name: ps, outbound: p.name })
-    const ips = policyCIDRs(p, lib)
-    if (ips.length) rules.push({ ip_cidr: ips, outbound: p.name })
-  })
-  // geoip / geosite 数据库在 1.12 移除，换成官方远程规则集
-  rules.push({ rule_set: ['geosite-cn', 'geoip-cn'], outbound: 'direct-out' })
+  if (!norules) {
+    // 与 Clash 那边一致：强制代理排在所有直连规则之前
+    if (forced.length) rules.push({ domain_suffix: forced, outbound: '🚀 节点选择' })
+    if (direct.length) rules.push({ domain_suffix: direct, outbound: 'direct-out' })
+    if (directIPs.length) rules.push({ ip_cidr: directIPs.map(x => x + '/32'), outbound: 'direct-out' })
+    act.forEach(p => {
+      const doms = policyDomains(p, lib)
+      if (doms.length) rules.push({ domain_suffix: doms, outbound: p.name })
+      const kw = (p.keywords || []).map(x => String(x).trim()).filter(Boolean)
+      if (kw.length) rules.push({ domain_keyword: kw, outbound: p.name })
+      const ps = (p.processes || []).map(x => String(x).trim()).filter(Boolean)
+      if (ps.length) rules.push({ process_name: ps, outbound: p.name })
+      const ips = policyCIDRs(p, lib)
+      if (ips.length) rules.push({ ip_cidr: ips, outbound: p.name })
+    })
+    // geoip / geosite 数据库在 1.12 移除，换成官方远程规则集
+    rules.push({ rule_set: ['geosite-cn', 'geoip-cn'], outbound: 'direct-out' })
+  }
 
   const fake = D.fakeIp !== false
   // 引导 DNS 只能是纯 IP：它负责解析其它 DNS 服务器和节点的域名，自己再依赖解析就成了死循环
@@ -4594,7 +4641,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups) {
     outbounds,
     route: {
       rules,
-      rule_set: [sbRuleSet('geosite-cn', 'sing-geosite'), sbRuleSet('geoip-cn', 'sing-geoip')],
+      ...(norules ? {} : { rule_set: [sbRuleSet('geosite-cn', 'sing-geosite'), sbRuleSet('geoip-cn', 'sing-geoip')] }),
       final: '🚀 节点选择',
       auto_detect_interface: true,
       // 节点服务器域名、直连目标的解析。1.14 起缺了它直接报错（以前靠 DNS 规则里的 outbound: any，1.14 已移除）
@@ -4767,11 +4814,12 @@ function airportToSR(n) {
   return null
 }
 
-function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
+function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts) {
+  const norules = !!(opts && opts.norules)
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
   const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
-  const FORCED = SET.proxyDomains || []
-  const autoOn = SET.autoSelect !== false
+  const FORCED = norules ? [] : (SET.proxyDomains || [])
+  const autoOn = !norules && SET.autoSelect !== false
   const autoIv = (() => { const n = parseInt(SET.autoSelectInterval, 10); return Number.isFinite(n) && n >= 60 && n <= 86400 ? n : DEFAULT_AUTO_SELECT_INTERVAL })()
   // 链式在 SR 里没有忠实的 Relay 映射：硬塞落地会变成不带中转的直连、出口 IP 全变，故整条略过（同 genShare）。
   void chains
@@ -4802,16 +4850,16 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     upKept.push(nn)
   }
 
-  const liveR = REGIONS.filter(r => upKept.some(n => n.region === r.key))
+  const liveR = norules ? [] : REGIONS.filter(r => upKept.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
   const srGroups = (groups || []).map(g => g ? { ...g, name: srName(g.name) } : g)
-  const grps = resolveGroups(srGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
+  const grps = norules ? [] : resolveGroups(srGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const openOwnNames = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   const openAllN = [...openOwnNames, ...upKept.map(n => n.name)]
-  const act = (policies || []).filter(p => p.enabled !== false)
+  const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
 
   // Shadowrocket 的 dns-server 只认 IP / system。把 Clash 的 DoH URL 塞进去会让解析全挂，表现为「完全没网」。
   const dnsIP = [...(D.bootstrap || []), ...(D.domestic || []), ...(D.remote || []), '1.1.1.1', '8.8.8.8']
@@ -4848,26 +4896,36 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
   const rules = []
   rules.push('IP-CIDR,127.0.0.1/32,DIRECT,no-resolve')
   rules.push('IP-CIDR,::1/128,DIRECT,no-resolve')
-  for (const ip of (SET.directIPs || [])) {
-    const cidr = String(ip).includes('/') ? ip : `${ip}/32`
-    rules.push(`IP-CIDR,${cidr},DIRECT,no-resolve`)
+  if (norules) {
+    for (const ip of (SET.directIPs || [])) {
+      const cidr = String(ip).includes('/') ? ip : `${ip}/32`
+      rules.push(`IP-CIDR,${cidr},DIRECT,no-resolve`)
+    }
+    rules.push('FINAL,🚀 节点选择')
+  } else {
+    for (const ip of (SET.directIPs || [])) {
+      const cidr = String(ip).includes('/') ? ip : `${ip}/32`
+      rules.push(`IP-CIDR,${cidr},DIRECT,no-resolve`)
+    }
+    for (const d of FORCED) rules.push(`DOMAIN-SUFFIX,${d},🚀 节点选择`)
+    if (SET.domain && !FORCED.includes(SET.domain)) rules.push(`DOMAIN-SUFFIX,${SET.domain},DIRECT`)
+    for (const d of (SET.directDomains || []).filter(d => !FORCED.includes(d))) rules.push(`DOMAIN-SUFFIX,${d},DIRECT`)
+    for (const p of act) {
+      const name = srName(p.name)
+      policyDomains(p, lib).forEach(d => rules.push(`DOMAIN-SUFFIX,${d},${name}`))
+      policyCIDRs(p, lib).forEach(cidr => rules.push(`${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},${name},no-resolve`))
+      // 规则按逗号切字段，带逗号的关键词会让整条规则错位
+      ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rules.push(`DOMAIN-KEYWORD,${k},${name}`))
+      // iOS 没有进程名匹配，不写 PROCESS-NAME
+    }
+    rules.push('GEOIP,CN,DIRECT')
+    rules.push(blacklist ? 'FINAL,DIRECT' : 'FINAL,🚀 节点选择')
   }
-  for (const d of FORCED) rules.push(`DOMAIN-SUFFIX,${d},🚀 节点选择`)
-  if (SET.domain && !FORCED.includes(SET.domain)) rules.push(`DOMAIN-SUFFIX,${SET.domain},DIRECT`)
-  for (const d of (SET.directDomains || []).filter(d => !FORCED.includes(d))) rules.push(`DOMAIN-SUFFIX,${d},DIRECT`)
-  for (const p of act) {
-    const name = srName(p.name)
-    policyDomains(p, lib).forEach(d => rules.push(`DOMAIN-SUFFIX,${d},${name}`))
-    policyCIDRs(p, lib).forEach(cidr => rules.push(`${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},${name},no-resolve`))
-    // 规则按逗号切字段，带逗号的关键词会让整条规则错位
-    ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rules.push(`DOMAIN-KEYWORD,${k},${name}`))
-    // iOS 没有进程名匹配，不写 PROCESS-NAME
-  }
-  rules.push('GEOIP,CN,DIRECT')
-  rules.push(blacklist ? 'FINAL,DIRECT' : 'FINAL,🚀 节点选择')
 
   return [
-    `# 订阅由 Cloudflare Worker 生成（${blacklist ? '黑名单模式' : '白名单模式'}）`,
+    norules
+      ? `# 订阅由 Cloudflare Worker 生成（仅节点 · 零规则）`
+      : `# 订阅由 Cloudflare Worker 生成（${blacklist ? '黑名单模式' : '白名单模式'}）`,
     `# 自有 ${ownNames.length} 节点 / 机场 ${upKept.length} 节点 / ${act.length} 条分流策略`,
     `[General]`,
     `bypass-system = true`,
@@ -4887,6 +4945,314 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups) {
     `[Rule]`,
     ...rules
   ].join('\n')
+}
+
+// ---------- Surge 原生 conf（iOS 5.17+ / Mac 6.4.3+ 原生支持 AnyTLS）----------
+function surgeParam(k, v) {
+  return srParam(k, v)
+}
+function surgeLine(name, type, server, port, params) {
+  return srLine(name, type, server, port, params)
+}
+function surgeWsParams(net, ws) {
+  if (String(net || '').toLowerCase() !== 'ws') return []
+  const host = (ws && ws.headers && (ws.headers.Host || ws.headers.host)) || ''
+  const path = (ws && ws.path) || '/'
+  return ['ws=true', surgeParam('ws-path', path), host ? surgeParam('ws-headers', `Host:${host}`) : null]
+}
+function surgePorts(s) {
+  const parts = sbPorts(s)
+  return parts.length ? parts.map(p => {
+    const [a, b] = p.split(':')
+    return a === b ? a : `${a}-${b}`
+  }).join(';') : ''
+}
+
+function ownToSurge(n, extraParams) {
+  if (!n) return null
+  const extra = Array.isArray(extraParams) ? extraParams.filter(Boolean) : []
+  const hasUnderlying = extra.some(x => /^underlying-proxy=/.test(x))
+  if (n.type === 'anytls') {
+    if (!n.u || !n.s || !n.p) return null
+    return surgeLine(n.name, 'anytls', n.s, n.p, [
+      surgeParam('password', n.u),
+      surgeParam('sni', n.sni || n.s),
+      'reuse=true',
+      ownInsecure(n) ? 'skip-cert-verify=true' : null,
+      ...extra
+    ])
+  }
+  if (n.type === 'hysteria2' || n.type === 'hy2') {
+    if (n.obfs) return null
+    if (!n.u || !n.s || !n.p) return null
+    const ph = !hasUnderlying && n.ports ? surgePorts(n.ports) : ''
+    return surgeLine(n.name, 'hysteria2', n.s, n.p, [
+      surgeParam('password', n.u),
+      n.sni ? surgeParam('sni', n.sni) : null,
+      ownInsecure(n) ? 'skip-cert-verify=true' : null,
+      ph ? surgeParam('port-hopping', ph) : null,
+      ...extra
+    ])
+  }
+  return null
+}
+
+function airportToSurge(n, extraParams) {
+  if (!n || !n.kv) return null
+  const v = k => n.kv[k] === undefined ? undefined : unquote(n.kv[k])
+  const t = v('type')
+  const server = v('server')
+  const port = v('port')
+  const sni = v('sni') || v('servername')
+  const insecure = v('skip-cert-verify') === 'true'
+  const net = v('network') || 'tcp'
+  if (!srNetOk(net)) return null
+  const ws = parseFlow(v('ws-opts'))
+  if (String(ws['v2ray-http-upgrade']) === 'true') return null
+  const udp = v('udp') !== 'false'
+  const extra = Array.isArray(extraParams) ? extraParams.filter(Boolean) : []
+  const hasUnderlying = extra.some(x => /^underlying-proxy=/.test(x))
+
+  if (t === 'anytls') {
+    if (!v('password')) return null
+    return surgeLine(n.name, 'anytls', server, port, [
+      surgeParam('password', v('password')),
+      sni ? surgeParam('sni', sni) : null,
+      'reuse=true',
+      insecure ? 'skip-cert-verify=true' : null,
+      ...extra
+    ])
+  }
+  if (t === 'ss') {
+    const plugin = String(v('plugin') || v('obfs') || '').toLowerCase()
+    const po = parseFlow(v('plugin-opts'))
+    let obfsParams = []
+    if (plugin) {
+      if (plugin !== 'obfs' && plugin !== 'obfs-local' && plugin !== 'simple-obfs') return null
+      const mode = String(po.mode || 'http').toLowerCase()
+      if (mode !== 'http' && mode !== 'tls') return null
+      obfsParams = [surgeParam('obfs', mode), po.host ? surgeParam('obfs-host', po.host) : null]
+    }
+    if (!v('cipher') || !v('password')) return null
+    return surgeLine(n.name, 'ss', server, port, [
+      surgeParam('encrypt-method', v('cipher')),
+      surgeParam('password', v('password')),
+      ...obfsParams,
+      udp ? 'udp-relay=true' : null,
+      ...extra
+    ])
+  }
+  if (t === 'trojan') {
+    if (!v('password')) return null
+    return surgeLine(n.name, 'trojan', server, port, [
+      surgeParam('password', v('password')),
+      sni ? surgeParam('sni', sni) : null,
+      insecure ? 'skip-cert-verify=true' : null,
+      ...surgeWsParams(net, ws),
+      udp ? 'udp-relay=true' : null,
+      ...extra
+    ])
+  }
+  if (t === 'vmess') {
+    if (!v('uuid')) return null
+    const tls = v('tls') === 'true' || !!sni
+    return surgeLine(n.name, 'vmess', server, port, [
+      surgeParam('username', v('uuid')),
+      'vmess-aead=true',
+      tls ? 'tls=true' : null,
+      sni ? surgeParam('sni', sni) : null,
+      insecure ? 'skip-cert-verify=true' : null,
+      ...surgeWsParams(net, ws),
+      udp ? 'udp-relay=true' : null,
+      ...extra
+    ])
+  }
+  if (t === 'hysteria2' || t === 'hy2') {
+    if (v('obfs')) return null
+    const pwd = v('password') || v('auth')
+    if (!pwd) return null
+    const ph = !hasUnderlying && v('ports') ? surgePorts(v('ports')) : ''
+    return surgeLine(n.name, 'hysteria2', server, port, [
+      surgeParam('password', pwd),
+      sni ? surgeParam('sni', sni) : null,
+      insecure ? 'skip-cert-verify=true' : null,
+      ph ? surgeParam('port-hopping', ph) : null,
+      ...extra
+    ])
+  }
+  if (t === 'tuic') {
+    if (!v('uuid') || !v('password')) return null
+    return surgeLine(n.name, 'tuic-v5', server, port, [
+      surgeParam('password', v('password')),
+      surgeParam('uuid', v('uuid')),
+      sni ? surgeParam('sni', sni) : null,
+      insecure ? 'skip-cert-verify=true' : null,
+      ...extra
+    ])
+  }
+  return null
+}
+
+function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, opts) {
+  const norules = !!(opts && opts.norules)
+  const reqUrl = (opts && opts.reqUrl) ? String(opts.reqUrl) : ''
+  const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
+  const D = { ...DEFAULT_DNS, ...(SET.dns || {}) }
+  const FORCED = norules ? [] : (SET.proxyDomains || [])
+  const autoOn = !norules && SET.autoSelect !== false
+  const autoIv = (() => { const n = parseInt(SET.autoSelectInterval, 10); return Number.isFinite(n) && n >= 60 && n <= 86400 ? n : DEFAULT_AUTO_SELECT_INTERVAL })()
+
+  const ownSurge = {}
+  for (const [k, n] of Object.entries(own || {})) ownSurge[k] = { ...n, name: srName(n.name) }
+
+  const ownLines = [], ownNames = [], ownKept = {}
+  for (const [k, n] of Object.entries(ownSurge)) {
+    const line = ownToSurge(n)
+    if (!line) continue
+    ownLines.push(line)
+    ownNames.push(n.name)
+    ownKept[k] = n
+  }
+
+  const upLines = [], upKept = []
+  for (const n of (up || [])) {
+    const nn = { ...n, name: srName(n.name) }
+    const line = airportToSurge(nn)
+    if (!line) continue
+    upLines.push(line)
+    upKept.push(nn)
+  }
+
+  const liveR = norules ? [] : REGIONS.filter(r => upKept.some(n => n.region === r.key))
+  const liveKeys = liveR.map(r => r.key)
+  const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
+  const surgeGroups = (groups || []).map(g => g ? { ...g, name: srName(g.name) } : g)
+  const grps = norules ? [] : resolveGroups(surgeGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
+  const lbGrps = grps.filter(g => !g.collapsed)
+  const grpNames = lbGrps.map(g => g.name)
+
+  // Surge 链式通过 underlying-proxy 表达；仅当落地节点能转出且中转目标也在 Surge 节点/组内才生成
+  const chLines = [], ch = []
+  const validTargets = new Set([...ownNames, ...upKept.map(n => n.name), ...regionNames, ...grpNames, 'DIRECT', 'REJECT'])
+  for (const c of resolveChains(chains, pool || up, ownKept, liveKeys, grps)) {
+    const cName = srName(c.name)
+    const viaName = srName(c.via)
+    if (grpNames.includes(cName) || !validTargets.has(viaName)) continue
+    if (norules && c.restricted) continue
+    const landNode = { ...c.land, name: cName }
+    const line = airportToSurge(landNode, [surgeParam('underlying-proxy', viaName)])
+    if (!line) continue
+    chLines.push(line)
+    ch.push({ id: c.id, name: cName, restricted: !!c.restricted })
+  }
+
+  const openOwnNames = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
+  const openChNames = ch.filter(c => !c.restricted).map(c => c.name)
+  const openAllN = [...openOwnNames, ...upKept.map(n => n.name), ...openChNames]
+  const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
+
+  const dnsIP = [...(D.bootstrap || []), ...(D.domestic || []), ...(D.remote || []), '1.1.1.1', '8.8.8.8']
+    .map(x => String(x).trim())
+    .filter(x => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(x))
+  const dnsServer = [...new Set(dnsIP.length ? dnsIP : ['223.5.5.5', '1.1.1.1', '8.8.8.8']), 'system'].join(', ')
+  const encryptedDns = [...(D.domestic || []), ...(D.remote || [])]
+    .map(x => String(x).trim())
+    .filter(x => /^https:\/\//i.test(x))
+    .slice(0, 2)
+
+  const policyIPs = norules ? [] : [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
+  const hasIntranet10 = !norules && policyIPs.some(c => /^10\./.test(String(c)))
+  const skipProxy = hasIntranet10
+    ? '127.0.0.1, 192.168.0.0/16, 172.16.0.0/12, localhost, *.local, captive.apple.com'
+    : '127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com'
+  const tunExcluded = hasIntranet10
+    ? '127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
+    : '10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
+
+  const surgeOutGroups = []
+  const selectMembers = [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...openChNames, ...regionNames, 'DIRECT']
+    .filter((x, i, a) => x && a.indexOf(x) === i)
+  surgeOutGroups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
+  if (autoOn && openAllN.length) {
+    surgeOutGroups.push(`♻️ 自动选择 = url-test, ${openAllN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
+  }
+  for (const g of lbGrps) {
+    surgeOutGroups.push(`${g.name} = url-test, ${g.members.join(', ')}, url=${g.url}, interval=${g.interval}`)
+  }
+  for (const r of liveR) {
+    const ns = upKept.filter(n => n.region === r.key).map(n => n.name)
+    if (!ns.length) continue
+    surgeOutGroups.push(`${r.flag} ${r.cn} = url-test, ${ns.join(', ')}, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50`)
+  }
+  for (const p of act) {
+    const t = resolveTargets(p, liveKeys, ownKept, ch, grps).map(srName)
+    const mem = []
+    const add = x => { if (x && !mem.includes(x)) mem.push(x) }
+    t.forEach(add)
+    if (!p.strict) { add('🚀 节点选择'); add('DIRECT') }
+    surgeOutGroups.push(`${srName(p.name)} = select, ${mem.join(', ')}`)
+  }
+
+  const rules = []
+  rules.push('IP-CIDR,127.0.0.1/32,DIRECT,no-resolve')
+  rules.push('IP-CIDR,::1/128,DIRECT,no-resolve')
+  if (norules) {
+    for (const ip of (SET.directIPs || [])) {
+      const cidr = String(ip).includes('/') ? ip : `${ip}/32`
+      rules.push(`IP-CIDR,${cidr},DIRECT,no-resolve`)
+    }
+    rules.push('FINAL,🚀 节点选择,dns-failed')
+  } else {
+    for (const ip of (SET.directIPs || [])) {
+      const cidr = String(ip).includes('/') ? ip : `${ip}/32`
+      rules.push(`IP-CIDR,${cidr},DIRECT,no-resolve`)
+    }
+    for (const d of FORCED) rules.push(`DOMAIN-SUFFIX,${d},🚀 节点选择`)
+    if (SET.domain && !FORCED.includes(SET.domain)) rules.push(`DOMAIN-SUFFIX,${SET.domain},DIRECT`)
+    for (const d of (SET.directDomains || []).filter(d => !FORCED.includes(d))) rules.push(`DOMAIN-SUFFIX,${d},DIRECT`)
+    for (const p of act) {
+      const name = srName(p.name)
+      policyDomains(p, lib).forEach(d => rules.push(`DOMAIN-SUFFIX,${d},${name}`))
+      policyCIDRs(p, lib).forEach(cidr => rules.push(`${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},${name},no-resolve`))
+      ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rules.push(`DOMAIN-KEYWORD,${k},${name}`))
+      ;(p.processes || []).map(ruleVal).filter(Boolean).forEach(proc => rules.push(`PROCESS-NAME,${proc},${name}`))
+    }
+    if (hasIntranet10) rules.push('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
+    rules.push('GEOIP,CN,DIRECT')
+    rules.push(blacklist ? 'FINAL,DIRECT,dns-failed' : 'FINAL,🚀 节点选择,dns-failed')
+  }
+
+  const lines = []
+  if (reqUrl) lines.push(`#!MANAGED-CONFIG ${reqUrl} interval=43200 strict=false`)
+  lines.push(
+    norules
+      ? `# 订阅由 Cloudflare Worker 生成（Surge 仅节点 · 零规则）`
+      : `# 订阅由 Cloudflare Worker 生成（Surge ${blacklist ? '黑名单模式' : '白名单模式'}）`,
+    `# 自有 ${ownNames.length} 节点 / 机场 ${upKept.length} 节点 / ${act.length} 条分流策略`,
+    `[General]`,
+    `loglevel = notify`,
+    `skip-proxy = ${skipProxy}`,
+    `tun-excluded-routes = ${tunExcluded}`,
+    `dns-server = ${dnsServer}`,
+    ...(encryptedDns.length ? [`encrypted-dns-server = ${encryptedDns.join(', ')}`] : []),
+    `ipv6 = false`,
+    `internet-test-url = http://www.gstatic.com/generate_204`,
+    `proxy-test-url = http://www.gstatic.com/generate_204`,
+    `test-timeout = 5`,
+    ``,
+    `[Proxy]`,
+    ...ownLines,
+    ...upLines,
+    ...chLines,
+    ``,
+    `[Proxy Group]`,
+    ...surgeOutGroups,
+    ``,
+    `[Rule]`,
+    ...rules
+  )
+  return lines.join('\n')
 }
 
 // ---------- 分享链接（v2rayN / 通用 base64 订阅）----------
@@ -6604,8 +6970,10 @@ function upMeta(m, id){
 const CLIENTS = [
   { k:'clash', label:'Clash', hint:'Clash Verge Rev、Mihomo Party、FlClash、Stash、Clash Meta for Android 等 mihomo 内核客户端', q:'',
     imp: (u, n) => 'clash://install-config?url=' + encodeURIComponent(u) + '&name=' + encodeURIComponent(n) },
+  { k:'surge', label:'Surge', hint:'Surge Mac (≥ 6.4.3) 与 Surge iOS (≥ 5.17 / Surge 6)，原生支持 AnyTLS 与托管自动更新', q:'&fmt=surge',
+    imp: u => 'surge:///install-config?url=' + encodeURIComponent(u) },
   { k:'shadowrocket', label:'Shadowrocket', hint:'小火箭。Shadowrocket 同一地址按 UA 下发原生 conf，这里显式带上参数更稳（Mac 版有时用浏览器的 UA 来拉）', q:'&fmt=shadowrocket',
-    imp: (u, n) => 'shadowrocket://add/sub://' + btoa(u) + '?remark=' + encodeURIComponent(n) },
+    imp: (u, n) => 'shadowrocket://add/sub://' + btoa(unescape(encodeURIComponent(u))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '') + '?remark=' + encodeURIComponent(n) },
   { k:'singbox', label:'sing-box', hint:'sing-box 1.12 及以上的官方客户端（SFI / SFA / SFM），下发带 TUN 入站的完整配置', q:'&fmt=singbox',
     imp: (u, n) => 'sing-box://import-remote-profile?url=' + encodeURIComponent(u) + '#' + encodeURIComponent(n) },
   { k:'share', label:'通用', hint:'v2rayN、v2rayNG、Hiddify 等只认节点列表的客户端。这个格式不含分流规则，也不含链式代理', q:'&fmt=share', imp: null }
@@ -7116,7 +7484,7 @@ function hlCode(t, f){
       return m ? '<span class="k">' + m[1] + '</span>' + e.slice(m[1].length) : e
     }
     if (/^\\s*(#|\\/\\/|;)/.test(l)) return '<span class="cm">' + e + '</span>'
-    if (f === 'shadowrocket' && /^\\s*\\[[^\\]]+\\]\\s*$/.test(l)) return '<span class="k">' + e + '</span>'
+    if ((f === 'shadowrocket' || f === 'surge') && /^\\s*\\[[^\\]]+\\]\\s*$/.test(l)) return '<span class="k">' + e + '</span>'
     const m = e.match(/^(\\s*-?\\s*)([\\w.-]+)(:|\\s*=)/)
     return m ? m[1] + '<span class="k">' + m[2] + '</span>' + e.slice(m[1].length + m[2].length) : e
   }).join('\\n')
