@@ -2184,13 +2184,10 @@ async function renderSub(prof, fmt, opts, event) {
   if (!view) return null
   const f = applyProfile(view, rawOwn, up, rawPol.filter(p => p.enabled !== false))
   if (norules) {
-    // 零规则模式：剥离所有预设策略并强制剔除受限/家宽节点，防止全局流量误穿家宽导致 4 倍计费
-    for (const k of Object.keys(f.own)) {
-      if (isRestrictedNode(f.own[k])) delete f.own[k]
-    }
+    // 零规则模式：仅剥离预设分流策略与分组，完整下发该订阅角色有权访问的全部节点（含家宽与链式节点）
     f.policies = []
   }
-  const useChains = norules ? (chains || []).filter(c => c && !isRestrictedNode(c)) : chains
+  const useChains = chains
   const useGroups = norules ? [] : groups
   // URL 上的 mode 优先，其次用档案/套餐自己的设定
   const black = (opts.mode || view.mode || 'whitelist') === 'blacklist'
@@ -3869,6 +3866,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, o
   const SELF = norules ? '' : cleanDomain(SET.domain)
   const ownN = Object.values(own).map(n => n.name)
   const openOwnN = Object.values(own).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const resOwnN = Object.values(own).filter(n => isRestrictedNode(n)).map(n => n.name)
   const upN = up.map(n => n.name)
   const liveR = norules ? [] : REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
@@ -3877,8 +3875,9 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, o
   const lbGrps = grps.filter(g => !g.collapsed)
   const grpNames = lbGrps.map(g => g.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
-  const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name) && (!norules || !c.restricted))
+  const ch = resolveChains(chains, pool || up, own, liveKeys, grps).filter(c => !grpNames.includes(c.name))
   const openChN = ch.filter(c => !c.restricted).map(c => c.name)
+  const resChN = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upN, ...openChN]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
   // 策略组名就是规则目标，两处必须是同一个字符串；清洗后撞名的，后来者补序号
@@ -4018,6 +4017,9 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, o
     return rs.join('\n')
   }).filter(Boolean).join('\n')
 
+  const selectProxies = norules
+    ? [...openOwnN, ...resOwnN, ...upN, ...openChN, ...resChN, 'DIRECT']
+    : [...openOwnN, ...openGrpNames, ...upN, ...openChN, ...regionNames, 'DIRECT']
   const tail = norules
     ? [`  - MATCH,🚀 节点选择`]
     : (blacklist
@@ -4126,7 +4128,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, o
     `proxy-groups:`,
     `  - name: "🚀 节点选择"`,
     `    type: select`,
-    `    proxies: [${q([...openOwnN, ...openGrpNames, ...upN, ...openChN, ...regionNames, 'DIRECT'])}]`,
+    `    proxies: [${q(selectProxies)}]`,
     // 一个非受限节点都没有时不能生成：空的 url-test 组会让 mihomo 报 use or proxies missing
     ...(autoOn && openAllN.length ? [
       `  - name: "♻️ 自动选择"`,
@@ -4494,6 +4496,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
   for (const [k, n] of Object.entries(own || {})) { const o = ownToSB(n); if (o) { ownOut.push(o); ownKept[k] = n } }
   const ownN = Object.values(ownKept).map(n => n.name)
   const openOwnN = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const resOwnN = Object.values(ownKept).filter(n => isRestrictedNode(n)).map(n => n.name)
   const liveR = norules ? [] : REGIONS.filter(r => up.some(n => n.region === r.key))
   const liveKeys = liveR.map(r => r.key)
   const regionNames = liveR.map(r => `${r.flag} ${r.cn}`)
@@ -4508,7 +4511,6 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
   const chOut = [], ch = []
   for (const c of resolveChains(chains, pool || up, ownKept, liveKeys, grps)) {
     if (grpNames.includes(c.name)) continue
-    if (norules && c.restricted) continue
     const o = toSB({ ...c.land, name: c.name })
     if (!o) continue
     o.detour = c.via === 'DIRECT' ? 'direct-out' : c.via === 'REJECT' ? 'block-out' : c.via
@@ -4516,6 +4518,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
     ch.push({ id: c.id, name: o.tag, restricted: !!c.restricted })
   }
   const openChN = ch.filter(c => !c.restricted).map(c => c.name)
+  const resChN = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upOut.map(o => o.tag), ...openChN]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
 
@@ -4544,8 +4547,11 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
     outbounds: up.filter(n => n.region === r.key).map(n => n.name),
     url: 'http://www.gstatic.com/generate_204', interval: '5m'
   }))
-  // 全局选择组：单节点优先，负载均衡组排在自有节点之后（排除所有受限/家宽节点、组与链）
-  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: [...openOwnN, ...openGrpNames, ...upOut.map(o => o.tag), ...openChN, ...regionNames, 'direct-out'] })
+  // 全局选择组：单节点优先，正常分流模式排除受限/家宽节点；零规则模式完整包含当前角色全部节点
+  const sbSelectOutbounds = norules
+    ? [...openOwnN, ...resOwnN, ...upOut.map(o => o.tag), ...openChN, ...resChN, 'direct-out']
+    : [...openOwnN, ...openGrpNames, ...upOut.map(o => o.tag), ...openChN, ...regionNames, 'direct-out']
+  outbounds.push({ type: 'selector', tag: '🚀 节点选择', outbounds: sbSelectOutbounds })
 
   // 策略组
   act.forEach(p => {
@@ -4857,6 +4863,7 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts
   const grps = norules ? [] : resolveGroups(srGroups, ownKept, [...ownNames, ...upKept.map(n => n.name), ...regionNames])
   const lbGrps = grps.filter(g => !g.collapsed)
   const openOwnNames = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const resOwnNames = Object.values(ownKept).filter(n => isRestrictedNode(n)).map(n => n.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   const openAllN = [...openOwnNames, ...upKept.map(n => n.name)]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
@@ -4870,7 +4877,10 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts
   const srOutGroups = []
   // 默认选中列表第一项。单节点（非受限自有节点）优先排首位，负载均衡组排在自有节点之后，机场放其后，DIRECT 放末尾保底
   // （避免无非受限自有节点时默认选中 DIRECT 导致整机直连断网）。
-  const selectMembers = [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...regionNames, 'DIRECT'].filter((x, i, a) => x && a.indexOf(x) === i)
+  const rawSelectMembers = norules
+    ? [...openOwnNames, ...resOwnNames, ...upKept.map(n => n.name), 'DIRECT']
+    : [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...regionNames, 'DIRECT']
+  const selectMembers = rawSelectMembers.filter((x, i, a) => x && a.indexOf(x) === i)
   srOutGroups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
   if (autoOn && openAllN.length) {
     srOutGroups.push(`♻️ 自动选择 = url-test, ${openAllN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
@@ -5138,7 +5148,6 @@ function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, o
     const cName = srName(c.name)
     const viaName = srName(c.via)
     if (grpNames.includes(cName) || !validTargets.has(viaName)) continue
-    if (norules && c.restricted) continue
     const landNode = { ...c.land, name: cName }
     const line = airportToSurge(landNode, [surgeParam('underlying-proxy', viaName)])
     if (!line) continue
@@ -5147,8 +5156,10 @@ function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, o
   }
 
   const openOwnNames = Object.values(ownKept).filter(n => !isRestrictedNode(n)).map(n => n.name)
+  const resOwnNames = Object.values(ownKept).filter(n => isRestrictedNode(n)).map(n => n.name)
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   const openChNames = ch.filter(c => !c.restricted).map(c => c.name)
+  const resChNames = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnNames, ...upKept.map(n => n.name), ...openChNames]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
 
@@ -5171,8 +5182,10 @@ function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, o
     : '10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
 
   const surgeOutGroups = []
-  const selectMembers = [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...openChNames, ...regionNames, 'DIRECT']
-    .filter((x, i, a) => x && a.indexOf(x) === i)
+  const rawSelectMembers = norules
+    ? [...openOwnNames, ...resOwnNames, ...upKept.map(n => n.name), ...openChNames, ...resChNames, 'DIRECT']
+    : [...openOwnNames, ...openGrpNames, ...upKept.map(n => n.name), ...openChNames, ...regionNames, 'DIRECT']
+  const selectMembers = rawSelectMembers.filter((x, i, a) => x && a.indexOf(x) === i)
   surgeOutGroups.push(`🚀 节点选择 = select, ${selectMembers.join(', ')}`)
   if (autoOn && openAllN.length) {
     surgeOutGroups.push(`♻️ 自动选择 = url-test, ${openAllN.join(', ')}, url=http://www.gstatic.com/generate_204, interval=${autoIv}, tolerance=50`)
@@ -5394,10 +5407,10 @@ function shareLink(n) {
   return null
 }
 
-function genShare(up, ownCfg, st) {
-  const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
-  // base64 分享列表没有分流规则，跳过所有受限/家宽节点避免全流量走家宽
-  const own = Object.values(ownCfg || {}).filter(o => !isRestrictedNode(o)).map(o => ({ name: o.name, own: true, o: { ...o, s: o.s } }))
+function genShare(up, ownCfg) {
+  const vals = Object.values(ownCfg || {})
+  const orderedOwn = [...vals.filter(o => !isRestrictedNode(o)), ...vals.filter(o => isRestrictedNode(o))]
+  const own = orderedOwn.map(o => ({ name: o.name, own: true, o: { ...o, s: o.s } }))
   const links = [...own, ...up].map(shareLink).filter(Boolean)
   return b64utf8(links.join('\n'))
 }

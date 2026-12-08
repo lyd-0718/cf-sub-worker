@@ -3935,9 +3935,9 @@ sec('93. 家宽/受限节点（restricted）全格式 8 处硬隔离与小火箭
   ok(!srSelItems.includes('美西-家宽1'), 'Shadowrocket: 🚀 节点选择 排除受限节点')
   ok(srSelItems[0] !== 'DIRECT' && srSelItems[srSelItems.length - 1] === 'DIRECT', 'Shadowrocket: 无非受限自有节点时首位为机场节点，DIRECT 排末尾不导致默认直连')
 
-  // 6) genShare 跳过受限节点
+  // 6) genShare 完整输出全部授权节点（普通直出在前，受限家宽在后）
   const shareRaw = Buffer.from(T.genShare([], ownR, SET), 'base64').toString('utf8')
-  ok(!shareRaw.includes('res1.example.com') && shareRaw.includes('std1.example.com'), 'genShare: 无规则分享链接跳过受限家宽节点')
+  ok(shareRaw.includes('std1.example.com') && shareRaw.includes('res1.example.com') && shareRaw.indexOf('std1.example.com') < shareRaw.indexOf('res1.example.com'), 'genShare: 完整输出全部授权节点且普通直出排在受限家宽之前')
 
   // 7) API 禁止负载均衡组混编受限与普通节点
   KV.nodes = JSON.stringify(ownR)
@@ -4186,7 +4186,7 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
   const skipLine = sgText.split('\n').find(l => l.startsWith('skip-proxy =')) || ''
   ok(!skipLine.includes('10.0.0.0/8') && sgText.includes('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'), '存在 10.x 内网策略时从 skip-proxy 移出 10.0.0.0/8 并在策略规则后兜底直连')
 
-  // 4) &norules=1 全格式零规则 + 家宽强隔离 + 单次 roles KV 读取
+  // 4) &norules=1 全格式零规则下发角色全部节点 + 角色越权隔离 + 单次 roles KV 读取
   const restore = keep70(['nodes', 'roles', 'profiles', 'policies', 'lib', 'settings', 'groups', 'chains', 'upstreams', 'cache:nodes'])
   global.MANAGED_PROFILES = '1'
   try {
@@ -4195,11 +4195,14 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
       res1: { name: '美西-家宽', type: 'anytls', s: 'res.example.com', p: 443, u: 'shared-res', sni: 'res.example.com', restricted: true, credScope: 'anytls_res' }
     })
     KV.roles = JSON.stringify([
-      { id: 'admin_full', name: '全量', own: 'all', ups: [], regions: [], pols: 'all', policies: 'inherit', mode: 'whitelist' }
+      { id: 'admin_full', name: '全量', own: 'all', ups: [], regions: [], pols: 'all', policies: 'inherit', mode: 'whitelist' },
+      { id: 'member_basic', name: '标准', own: ['std1'], ups: [], regions: [], pols: 'all', policies: 'inherit', mode: 'whitelist' }
     ])
     const tok98 = 'nr_token_' + 'x'.repeat(20)
+    const tokBasic = 'nr_basic_' + 'y'.repeat(20)
     KV.profiles = JSON.stringify([
-      { id: 'mem98', name: '高阶研发', token: tok98, enabled: true, roleId: 'admin_full', creds: { std: 'personal_std_secret', res: 'personal_res_secret' } }
+      { id: 'mem98', name: '高阶研发', token: tok98, enabled: true, roleId: 'admin_full', creds: { std: 'personal_std_secret', res: 'personal_res_secret' } },
+      { id: 'mem98b', name: '标准成员', token: tokBasic, enabled: true, roleId: 'member_basic', creds: { std: 'basic_std_secret', res: '' } }
     ])
     KV.policies = JSON.stringify(surgePols)
     KV.settings = JSON.stringify(SET)
@@ -4216,24 +4219,37 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
       const resClash = await T.handle(reqClash, null)
       ok(resClash.status === 200 && roleReads === 1, `Clash norules=1 HTTP 200 且仅读取 1 次 roles KV（实际 ${roleReads}）`)
       const cy98 = yaml.load(await resClash.text())
-      ok(cy98.proxies.length === 1 && cy98.proxies[0].name === '美西-标准' && cy98.proxies[0].password === 'personal_std_secret', 'Clash norules=1 保留个人直出密码并彻底剔除受限家宽节点')
+      const pStd98 = cy98.proxies.find(p => p.name === '美西-标准')
+      const pRes98 = cy98.proxies.find(p => p.name === '美西-家宽')
+      ok(cy98.proxies.length === 2 && pStd98?.password === 'personal_std_secret' && pRes98?.password === 'personal_res_secret', 'Clash norules=1 保留个人直出/家宽密码并完整输出全部授权节点')
       ok(cy98['proxy-groups'].length === 1 && cy98['proxy-groups'][0].name === '🚀 节点选择', 'Clash norules=1 仅输出唯一总选择组')
+      const clSel98 = cy98['proxy-groups'][0].proxies
+      ok(clSel98[0] === '美西-标准' && clSel98.includes('美西-家宽') && clSel98[clSel98.length - 1] === 'DIRECT', 'Clash norules=1 总选择组以普通节点排首位且包含家宽并兜底 DIRECT')
       ok(!cy98.rules.some(r => /GEOSITE|GEOIP|AI 服务|公司内网/.test(r)) && cy98.rules[cy98.rules.length - 1] === 'MATCH,🚀 节点选择', 'Clash norules=1 不含预设规则并直落 MATCH')
 
       const reqSurge = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=surge&norules=1`, { headers: { 'User-Agent': 'Surge/3000' } })
       const resSurge = await T.handle(reqSurge, null)
       const sg98 = await resSurge.text()
-      ok(resSurge.status === 200 && sg98.includes('password=personal_std_secret') && !sg98.includes('美西-家宽'), 'Surge norules=1 下发个人直出密码且隐藏家宽节点')
+      ok(resSurge.status === 200 && sg98.includes('password=personal_std_secret') && sg98.includes('password=personal_res_secret') && sg98.includes('美西-家宽'), 'Surge norules=1 下发个人直出和家宽密码且包含全部授权节点')
+      const sgSel98 = (sg98.split('\n').find(l => l.startsWith('🚀 节点选择 =')) || '').split(',').slice(1).map(s => s.trim())
+      ok(sgSel98[0] === '美西-标准' && sgSel98.includes('美西-家宽') && sgSel98[sgSel98.length - 1] === 'DIRECT', 'Surge norules=1 总选择组普通节点居首且包含家宽')
       ok(!sg98.includes('GEOIP,CN,DIRECT') && sg98.includes('FINAL,🚀 节点选择,dns-failed'), 'Surge norules=1 不含分流规则')
       ok(/filename\*=UTF-8''.*\.conf$/.test(resSurge.headers.get('Content-Disposition') || ''), 'Surge 响应头带 .conf 后缀')
 
       const reqSB = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=singbox&norules=1`)
       const sb98 = JSON.parse(await (await T.handle(reqSB, null)).text())
-      ok(!sb98.outbounds.some(o => o.tag === '美西-家宽') && !sb98.route.rule_set, 'sing-box norules=1 隐藏家宽且不带远程 rule_set')
+      const sbSel98 = sb98.outbounds.find(o => o.tag === '🚀 节点选择')?.outbounds || []
+      ok(sb98.outbounds.some(o => o.tag === '美西-家宽') && sbSel98[0] === '美西-标准' && sbSel98.includes('美西-家宽') && sbSel98[sbSel98.length - 1] === 'direct-out' && !sb98.route.rule_set, 'sing-box norules=1 完整输出家宽且不带远程 rule_set')
 
       const reqSR = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=shadowrocket&norules=1`)
       const sr98 = await (await T.handle(reqSR, null)).text()
-      ok(!sr98.includes('美西-家宽') && !sr98.includes('GEOIP,CN,DIRECT') && sr98.endsWith('FINAL,🚀 节点选择'), 'Shadowrocket norules=1 隐藏家宽且零分流')
+      const srSel98 = (sr98.split('\n').find(l => l.startsWith('🚀 节点选择 =')) || '').split(',').slice(1).map(s => s.trim())
+      ok(sr98.includes('美西-家宽') && srSel98[0] === '美西-标准' && srSel98.includes('美西-家宽') && srSel98[srSel98.length - 1] === 'DIRECT' && !sr98.includes('GEOIP,CN,DIRECT') && sr98.endsWith('FINAL,🚀 节点选择'), 'Shadowrocket norules=1 完整输出家宽且零分流')
+
+      // 标准套餐即使开启 norules=1 也绝不越权泄漏未授权的家宽节点
+      const reqBasic = new Request(`https://sub.example.com/sub?token=${tokBasic}&fmt=clash&norules=1`, { headers: { 'User-Agent': 'ClashVerge/2.0' } })
+      const cyBasic = yaml.load(await (await T.handle(reqBasic, null)).text())
+      ok(cyBasic.proxies.length === 1 && cyBasic.proxies[0].name === '美西-标准' && !cyBasic.proxies.some(p => p.name === '美西-家宽'), 'member_basic norules=1 严格保持权限边界，不越权下发家宽节点')
     } finally {
       global.CONF.get = origGet
     }
