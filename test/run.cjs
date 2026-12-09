@@ -14,7 +14,7 @@ global.CONF = {
   delete: async k => { delete KV[k] },
 }
 eval(fs.readFileSync(require('path').join(__dirname,'..','worker.js'), 'utf8') +
-  '\n;global.__t={genClash,genSB,genShare,genSurge,ownToSurge,airportToSurge,isNoRulesParam,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS,loadRoles,resolveProfileView,isRestrictedNode,adminHeaders,internalRoute,loadProfiles}')
+  '\n;global.__t={genClash,genSB,genShare,genSurge,ownToSurge,airportToSurge,isNoRulesParam,parseProxyLine,REGIONS,JUNK,unquote,applyNaming,DEFAULT_POLICIES,PRESETS,policyDomains,policyCIDRs,normalizeCIDR,resolveTarget,policyMembers,resolveTargets,targetList,DEFAULT_NODES,shareLink,adminHTML,aiPrimary,applyProfile,DEFAULT_PROFILES,profilePolicies,DEFAULT_SETTINGS,parseUserinfo,parseNotes,mergeMeta,JUNK,toBytes,splitFeed,looksBase64,b64decode,scrub,flagRegion,parseShareLine,parseBlockNode,parsePasted,feedParse,triesMsg,feedFormat,nestFlow,parseFlow,toSB,regionOf,apiRoute,hmac,sessionSecret,sha256,makeCookie,DEFAULT_NODES,resolveChains,chainLandingWarn,resolveTarget,contentDisposition,DEFAULT_DNS,DNS_GROUPS,shareToOwn,genSR,detectFmt,hashPassword,verifyPassword,safeEq,usageOf,memberUsageHeader,renderSub,matchRules,groupMembers,matchHost,inCidr4,inCidr6,libRefs,handle,adminRoute,BACKUP_KEYS,recordHit,strictLost,sessCookie,ipBucket,loginGate,ruleSource,flowVal,cleanDomain,splitDomains,ruleName,sbPorts,ssPlugin,ownToSB,sbDnsServer,sbTransport,kvOut,parseSSBody,collectFlow,realityOk,loadSettings,loadGroups,resolveGroups,groupRefs,ownInsecure,GROUP_RESERVED,REGION_GROUP_NAMES,DEFAULT_GROUP_URL,DEFAULT_GROUP_INTERVAL,GROUP_STRATEGIES,DEFAULT_AUTO_SELECT_INTERVAL,ANYTLS_POOL_DEFAULTS,loadRoles,resolveProfileView,isRestrictedNode,adminHeaders,internalRoute,loadProfiles}')
 const T = global.__t
 
 let pass = 0, fail = 0
@@ -4258,6 +4258,71 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
       global.CONF.get = origGet
     }
   } finally {
+    delete global.MANAGED_PROFILES
+    restore()
+  }
+}
+
+sec('99. 个人自建流量配额 Subscription-Userinfo（绝不回落第三方机场）')
+{
+  const restore = keep70(['nodes', 'roles', 'profiles', 'upstreams', 'cache:nodes', 'settings'])
+  global.SUB_SYNC_TOKEN = 'usage-test-token-99'
+  global.MANAGED_PROFILES = '1'
+  try {
+    const syncCall = async (path, method, body) => {
+      const u = new URL('https://sub.example.com' + path)
+      const req = new Request(u, {
+        method,
+        headers: { Authorization: 'Bearer ' + global.SUB_SYNC_TOKEN, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      })
+      const res = await T.internalRoute(req, u)
+      return { status: res.status, body: await res.json() }
+    }
+
+    KV.nodes = JSON.stringify({
+      std1: { name: '美西-标准', type: 'anytls', s: 'std.example.com', p: 443, u: 'shared-std', sni: 'std.example.com', credScope: 'anytls_std' }
+    })
+    KV.roles = JSON.stringify([
+      { id: 'member_basic', name: '标准', own: ['std1'], ups: 'all', regions: 'all', pols: 'all', policies: 'inherit', mode: 'whitelist' }
+    ])
+    // 故意放入第三方机场元数据（1000 GB），验证 renderSub 绝不返回或回落机场流量！
+    KV.upstreams = JSON.stringify([{ id: 'up1', name: '第三方机场', url: 'https://airport.example/sub', enabled: true }])
+    KV['cache:nodes'] = JSON.stringify({
+      at: Date.now(),
+      nodes: [{ name: '机场节点', kv: { name: '机场节点', type: 'ss', server: '1.2.3.4', port: '443', cipher: 'aes-128-gcm', password: 'abc' }, src: 'up1', r: 'hk' }],
+      meta: { up1: { up: 111, down: 222, total: 999999999999, expire: 1893456000 } }
+    })
+
+    const tokQuota = 'usage_q_' + 'a'.repeat(20)
+    const tokUnlim = 'usage_u_' + 'b'.repeat(20)
+    const tokNone = 'usage_n_' + 'c'.repeat(20)
+
+    const rSync = await syncCall('/api/internal/profiles', 'PUT', {
+      profiles: [
+        { id: 'm_q', name: '限额员工', token: tokQuota, enabled: true, roleId: 'member_basic', creds: { std: 'p1', res: '' }, usage: { up: 1024, down: 2048, total: 536870912000, expire: 0 } },
+        { id: 'm_u', name: '不限员工', token: tokUnlim, enabled: true, roleId: 'member_basic', creds: { std: 'p2', res: '' }, usage: { up: 5000, down: 6000, total: 0, expire: 0 } },
+        { id: 'm_n', name: '无用量员工', token: tokNone, enabled: true, roleId: 'member_basic', creds: { std: 'p3', res: '' } }
+      ]
+    })
+    ok(rSync.status === 200 && rSync.body.count === 3, 'PUT /api/internal/profiles 持久化个人 usage 字段')
+
+    // 1) 有 500 GiB 配额的员工返回个人 Subscription-Userinfo
+    const resQ = await T.handle(new Request(`https://sub.example.com/sub?token=${tokQuota}&fmt=clash`), null)
+    ok(resQ.status === 200 && resQ.headers.get('Subscription-Userinfo') === 'upload=1024; download=2048; total=536870912000; expire=0', '限额员工返回个人自建 Subscription-Userinfo（500 GiB），不受机场 999GB 干扰')
+
+    // 2) 不限流量 (total=0) 员工不发 Subscription-Userinfo，且绝不回落机场流量
+    const resU = await T.handle(new Request(`https://sub.example.com/sub?token=${tokUnlim}&fmt=clash`), null)
+    ok(resU.status === 200 && !resU.headers.get('Subscription-Userinfo'), '不限配额员工不发送 Subscription-Userinfo，绝不回落第三方机场流量')
+
+    // 3) 未携带 usage 字段的档案同样绝不回落第三方机场流量
+    const resN = await T.handle(new Request(`https://sub.example.com/sub?token=${tokNone}&fmt=clash`), null)
+    ok(resN.status === 200 && !resN.headers.get('Subscription-Userinfo'), '无 usage 字段时绝不回落第三方机场 Subscription-Userinfo')
+
+    // 4) memberUsageHeader 边界校验（负数钳 0）
+    ok(T.memberUsageHeader({ usage: { up: -5, down: 12.6, total: 1000, expire: -1 } }) === 'upload=0; download=13; total=1000; expire=0', 'memberUsageHeader 自动将负数钳制为 0 并取整')
+  } finally {
+    delete global.SUB_SYNC_TOKEN
     delete global.MANAGED_PROFILES
     restore()
   }

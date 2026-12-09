@@ -2162,6 +2162,17 @@ function usageOf(prof, ups, meta) {
   return any ? `upload=${Math.round(up)}; download=${Math.round(down)}; total=${Math.round(total)}; expire=${expire}` : ''
 }
 
+function memberUsageHeader(prof) {
+  const u = prof && prof.usage
+  if (!u || typeof u !== 'object') return ''
+  const up = Math.max(0, Math.round(Number(u.up) || 0))
+  const down = Math.max(0, Math.round(Number(u.down) || 0))
+  const total = Math.max(0, Math.round(Number(u.total) || 0))
+  const expire = Math.max(0, Math.round(Number(u.expire) || 0))
+  if (!Number.isFinite(up) || !Number.isFinite(down) || !Number.isFinite(total) || total <= 0) return ''
+  return `upload=${up}; download=${down}; total=${total}; expire=${Number.isFinite(expire) ? expire : 0}`
+}
+
 // 一份订阅的完整内容。订阅端点与管理端「预览」「规则测试」共用这一条路径 ——
 // 各写一套的话，预览里看着对，客户端拿到的却是另一份，预览就没有意义了。
 async function renderSub(prof, fmt, opts, event) {
@@ -2191,7 +2202,8 @@ async function renderSub(prof, fmt, opts, event) {
   const useGroups = norules ? [] : groups
   // URL 上的 mode 优先，其次用档案/套餐自己的设定
   const black = (opts.mode || view.mode || 'whitelist') === 'blacklist'
-  const out = { fmt, usage: usageOf(view, ups, d.meta), ext: '', nodes: Object.keys(f.own).length + f.up.length, policies: f.policies.length }
+  // 仅向客户端下发成员个人自建配额/用量，绝不展示或回落到第三方机场流量
+  const out = { fmt, usage: memberUsageHeader(view), ext: '', nodes: Object.keys(f.own).length + f.up.length, policies: f.policies.length }
   const genOpts = { norules, reqUrl: opts.reqUrl || '' }
   // 链式节点是 Clash / sing-box / Surge 专有能力，分享链接格式里没有对应表达，
   // 只能整条略过 —— 硬塞一个落地节点进去会变成不带中转的直连，出口 IP 全变。
@@ -2439,6 +2451,15 @@ async function internalRoute(req, url) {
         const std = String(x.creds.std || '').trim().slice(0, 128)
         const res = String(x.creds.res || '').trim().slice(0, 128)
         if (std || res) rec.creds = { std, res }
+      }
+      if (x.usage && typeof x.usage === 'object' && !Array.isArray(x.usage)) {
+        const up = Math.max(0, Math.round(Number(x.usage.up) || 0))
+        const down = Math.max(0, Math.round(Number(x.usage.down) || 0))
+        const total = Math.max(0, Math.round(Number(x.usage.total) || 0))
+        const expire = Math.max(0, Math.round(Number(x.usage.expire) || 0))
+        if (Number.isFinite(up) && Number.isFinite(down) && Number.isFinite(total) && Number.isFinite(expire)) {
+          rec.usage = { up, down, total, expire }
+        }
       }
       clean.push(rec)
     }
