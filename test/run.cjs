@@ -3359,7 +3359,11 @@ sec('85. 同一策略和域名集包含 IP 地址或网段')
     sbDirectFirst.route.rules.findIndex(r => r.outbound === '公司' && (r.ip_cidr || []).includes('203.0.113.10/32')), 'sing-box 的既有直连 IP 同样优先于策略')
   const sr = T.genSR(false, [], samplePolicies, sampleLib, OWN, SET)
   ok(sr.includes('IP-CIDR,198.51.100.7/32,公司,no-resolve') && sr.includes('IP-CIDR6,2001:db8:1234::/48,公司,no-resolve'), 'Shadowrocket 输出 IP 规则')
-  ok(sr.includes('tun-excluded-routes = 10.0.0.0/8,'), 'Shadowrocket 的既有 TUN 排除路由保持原样')
+  const srSkipLine = sr.split('\n').find(l => l.startsWith('skip-proxy =')) || ''
+  const srTunLine = sr.split('\n').find(l => l.startsWith('tun-excluded-routes =')) || ''
+  ok(!srSkipLine.includes('10.0.0.0/8') && !srTunLine.includes('10.0.0.0/8') && sr.includes('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'), 'Shadowrocket 存在 10.x 内网策略时放行 10.0.0.0/8 进 TUN 并在策略后兜底直连')
+  const srNo10 = T.genSR(false, [], [{ ...samplePolicies[0], presets: [], domains: ['198.51.100.7'] }], sampleLib, OWN, SET)
+  ok(srNo10.includes('tun-excluded-routes = 10.0.0.0/8,'), 'Shadowrocket 无 10.x 策略时保持既有 TUN 排除路由')
   ok(T.normalizeCIDR('198.51.100.7') === '198.51.100.7/32' && T.normalizeCIDR('2001:DB8::1') === '2001:db8::1/128', '单个地址规范化')
   ok(['198.51.100.256', '198.51.100.0/33', '198.51.100.7:443', '2001:db8::/129', ':::', 'fe80::1%en0'].every(x => !T.normalizeCIDR(x)), '非法地址、前缀、端口及 IPv6 zone 被拒绝')
 
@@ -4205,7 +4209,7 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
       { id: 'mem98b', name: '标准成员', token: tokBasic, enabled: true, roleId: 'member_basic', creds: { std: 'basic_std_secret', res: '' } }
     ])
     KV.policies = JSON.stringify(surgePols)
-    KV.settings = JSON.stringify(SET)
+    KV.settings = JSON.stringify({ ...SET, directIPs: ['203.0.113.10'] })
     KV.groups = JSON.stringify([{ id: 'g_res', name: '⚖️ 家宽均衡', members: ['own:res1'], enabled: true }])
 
     let roleReads = 0
@@ -4239,7 +4243,7 @@ sec('98. Surge 原生生成 + 零规则模式 (&norules=1) + 死测试回收')
       const reqSB = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=singbox&norules=1`)
       const sb98 = JSON.parse(await (await T.handle(reqSB, null)).text())
       const sbSel98 = sb98.outbounds.find(o => o.tag === '🚀 节点选择')?.outbounds || []
-      ok(sb98.outbounds.some(o => o.tag === '美西-家宽') && sbSel98[0] === '美西-标准' && sbSel98.includes('美西-家宽') && sbSel98[sbSel98.length - 1] === 'direct-out' && !sb98.route.rule_set, 'sing-box norules=1 完整输出家宽且不带远程 rule_set')
+      ok(sb98.outbounds.some(o => o.tag === '美西-家宽') && sbSel98[0] === '美西-标准' && sbSel98.includes('美西-家宽') && sbSel98[sbSel98.length - 1] === 'direct-out' && !sb98.route.rule_set && sb98.route.rules.some(r => r.outbound === 'direct-out' && (r.ip_cidr || []).includes('203.0.113.10/32')), 'sing-box norules=1 完整输出家宽、不带远程 rule_set 并保留 directIPs 直连')
 
       const reqSR = new Request(`https://sub.example.com/sub?token=${tok98}&fmt=shadowrocket&norules=1`)
       const sr98 = await (await T.handle(reqSR, null)).text()

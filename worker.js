@@ -3880,6 +3880,7 @@ function genClash(blacklist, up, policies, lib, own, st, chains, pool, groups, o
   const resChN = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upN, ...openChN]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
+  const { hasIntranet10, skipProxy, tunExcluded } = intranetRoutes10(act, lib, norules)
   // 策略组名就是规则目标，两处必须是同一个字符串；清洗后撞名的，后来者补序号
   const pName = new Map(), usedP = new Set(grpNames)
   for (const p of act) {
@@ -4521,6 +4522,7 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
   const resChN = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnN, ...upOut.map(o => o.tag), ...openChN]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
+  const { hasIntranet10, skipProxy, tunExcluded } = intranetRoutes10(act, lib, norules)
 
   // Clash 里的 DIRECT / REJECT 在 sing-box 中是具名 outbound
   const mapTag = t => t === 'DIRECT' ? 'direct-out' : t === 'REJECT' ? 'block-out' : t
@@ -4571,7 +4573,8 @@ function genSB(up, policies, lib, own, st, chains, pool, groups, opts) {
   const rules = norules ? [
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
-    { ip_is_private: true, outbound: 'direct-out' }
+    { ip_is_private: true, outbound: 'direct-out' },
+    ...(directIPs.length ? [{ ip_cidr: directIPs.map(x => x + '/32'), outbound: 'direct-out' }] : [])
   ] : [
     // 入站上的 sniff 在 1.13 起报错。嗅探与 DNS 劫持都改成规则动作，必须排在最前：
     // 后面的域名规则要靠嗅探拿到域名，hijack-dns 要靠嗅探认出 DNS 流量
@@ -4820,6 +4823,20 @@ function airportToSR(n) {
   return null
 }
 
+// 当策略中显式指定了 10.x 内网网段时，Shadowrocket 与 Surge 的 skip-proxy / tun-excluded-routes
+// 必须移出 10.0.0.0/8 并在策略规则末尾补一条 10.0.0.0/8 → DIRECT 兜底，让匹配内网规则的流量先进入隧道。
+function intranetRoutes10(act, lib, norules) {
+  const policyIPs = norules ? [] : [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
+  const hasIntranet10 = !norules && policyIPs.some(c => /^10\./.test(String(c)))
+  const skipProxy = hasIntranet10
+    ? '127.0.0.1, 192.168.0.0/16, 172.16.0.0/12, localhost, *.local, captive.apple.com'
+    : '127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com'
+  const tunExcluded = hasIntranet10
+    ? '127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
+    : '10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
+  return { hasIntranet10, skipProxy, tunExcluded }
+}
+
 function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts) {
   const norules = !!(opts && opts.norules)
   const SET = { ...DEFAULT_SETTINGS, ...(st || {}) }
@@ -4867,6 +4884,7 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts
   const openGrpNames = lbGrps.filter(g => !g.restricted).map(g => g.name)
   const openAllN = [...openOwnNames, ...upKept.map(n => n.name)]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
+  const { hasIntranet10, skipProxy, tunExcluded } = intranetRoutes10(act, lib, norules)
 
   // Shadowrocket 的 dns-server 只认 IP / system。把 Clash 的 DoH URL 塞进去会让解析全挂，表现为「完全没网」。
   const dnsIP = [...(D.bootstrap || []), ...(D.domestic || []), ...(D.remote || []), '1.1.1.1', '8.8.8.8']
@@ -4928,6 +4946,7 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts
       ;(p.keywords || []).map(ruleVal).filter(Boolean).forEach(k => rules.push(`DOMAIN-KEYWORD,${k},${name}`))
       // iOS 没有进程名匹配，不写 PROCESS-NAME
     }
+    if (hasIntranet10) rules.push('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
     rules.push('GEOIP,CN,DIRECT')
     rules.push(blacklist ? 'FINAL,DIRECT' : 'FINAL,🚀 节点选择')
   }
@@ -4939,8 +4958,8 @@ function genSR(blacklist, up, policies, lib, own, st, chains, pool, groups, opts
     `# 自有 ${ownNames.length} 节点 / 机场 ${upKept.length} 节点 / ${act.length} 条分流策略`,
     `[General]`,
     `bypass-system = true`,
-    `skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com`,
-    `tun-excluded-routes = 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16`,
+    `skip-proxy = ${skipProxy}`,
+    `tun-excluded-routes = ${tunExcluded}`,
     `dns-server = ${dnsServer}`,
     `fallback-dns-server = system`,
     `ipv6 = false`,
@@ -5162,6 +5181,7 @@ function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, o
   const resChNames = ch.filter(c => c.restricted).map(c => c.name)
   const openAllN = [...openOwnNames, ...upKept.map(n => n.name), ...openChNames]
   const act = norules ? [] : (policies || []).filter(p => p.enabled !== false)
+  const { hasIntranet10, skipProxy, tunExcluded } = intranetRoutes10(act, lib, norules)
 
   const dnsIP = [...(D.bootstrap || []), ...(D.domestic || []), ...(D.remote || []), '1.1.1.1', '8.8.8.8']
     .map(x => String(x).trim())
@@ -5171,15 +5191,6 @@ function genSurge(blacklist, up, policies, lib, own, st, chains, pool, groups, o
     .map(x => String(x).trim())
     .filter(x => /^https:\/\//i.test(x))
     .slice(0, 2)
-
-  const policyIPs = norules ? [] : [...new Set(act.flatMap(p => policyCIDRs(p, lib)))]
-  const hasIntranet10 = !norules && policyIPs.some(c => /^10\./.test(String(c)))
-  const skipProxy = hasIntranet10
-    ? '127.0.0.1, 192.168.0.0/16, 172.16.0.0/12, localhost, *.local, captive.apple.com'
-    : '127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com'
-  const tunExcluded = hasIntranet10
-    ? '127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
-    : '10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
 
   const surgeOutGroups = []
   const rawSelectMembers = norules
