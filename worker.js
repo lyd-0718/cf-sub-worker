@@ -2149,6 +2149,8 @@ function isNoRulesParam(url) {
 // 订阅里的机场用量合计：流量相加，到期取最早的一家。
 // 以前这里写死「1000GB、永不过期」—— 客户端上的数字和机场实际情况毫无关系，
 // 机场快到期了在客户端里也看不出来。一家都拿不到用量时不给这个头，不编数字。
+// 注：renderSub 已不再使用此函数（订阅仅下发成员个人自建配额，绝不回落第三方机场用量），
+// 仅保留供既有单测直接回归调用。
 function usageOf(prof, ups, meta) {
   let up = 0, down = 0, total = 0, expire = 0, any = false
   for (const u of ups || []) {
@@ -2162,15 +2164,38 @@ function usageOf(prof, ups, meta) {
   return any ? `upload=${Math.round(up)}; download=${Math.round(down)}; total=${Math.round(total)}; expire=${expire}` : ''
 }
 
+// 严格的非负安全整数清洗：仅接受有限数字或纯十进制数字字符串（undefined 视为 0），
+// 拒绝布尔/数组/对象/null/NaN/Infinity/畸形字符串，并钳制到 [0, Number.MAX_SAFE_INTEGER] 防止科学计数法输出。
+function sanitizeUsageInt(v) {
+  if (v === undefined) return 0
+  let n
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return null
+    n = v
+  } else if (typeof v === 'string') {
+    if (!/^\d+$/.test(v)) return null
+    n = Number(v)
+    if (!Number.isFinite(n)) return null
+  } else {
+    return null
+  }
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(n)))
+}
+
+function sanitizeUsage(u) {
+  if (!u || typeof u !== 'object' || Array.isArray(u)) return null
+  const up = sanitizeUsageInt(u.up)
+  const down = sanitizeUsageInt(u.down)
+  const total = sanitizeUsageInt(u.total)
+  const expire = sanitizeUsageInt(u.expire)
+  if (up === null || down === null || total === null || expire === null) return null
+  return { up, down, total, expire }
+}
+
 function memberUsageHeader(prof) {
-  const u = prof && prof.usage
-  if (!u || typeof u !== 'object') return ''
-  const up = Math.max(0, Math.round(Number(u.up) || 0))
-  const down = Math.max(0, Math.round(Number(u.down) || 0))
-  const total = Math.max(0, Math.round(Number(u.total) || 0))
-  const expire = Math.max(0, Math.round(Number(u.expire) || 0))
-  if (!Number.isFinite(up) || !Number.isFinite(down) || !Number.isFinite(total) || total <= 0) return ''
-  return `upload=${up}; download=${down}; total=${total}; expire=${Number.isFinite(expire) ? expire : 0}`
+  const u = sanitizeUsage(prof && prof.usage)
+  if (!u || u.total <= 0) return ''
+  return `upload=${u.up}; download=${u.down}; total=${u.total}; expire=${u.expire}`
 }
 
 // 一份订阅的完整内容。订阅端点与管理端「预览」「规则测试」共用这一条路径 ——
@@ -2181,14 +2206,13 @@ async function renderSub(prof, fmt, opts, event) {
   // upstream=false：应急开关，只下发自有节点
   const d = opts.upstream === false ? { all: [], meta: {} } : await swrNodes(event)
   const up = (d.all || []).filter(n => !n.off)
-  const [rawOwn, rawPol, lib, set, chains, groups, ups, roles] = await Promise.all([
+  const [rawOwn, rawPol, lib, set, chains, groups, roles] = await Promise.all([
     loadOwn(),
     norules ? Promise.resolve([]) : loadPolicies(),
     norules ? Promise.resolve({}) : loadLib(),
     loadSettings(),
     loadChains(),
     norules ? Promise.resolve([]) : loadGroups(),
-    kvGet('upstreams', []),
     opts.roles ? Promise.resolve(opts.roles) : loadRoles()
   ])
   const view = prof && prof.roleId ? resolveProfileView(prof, roles) : prof
@@ -2452,14 +2476,11 @@ async function internalRoute(req, url) {
         const res = String(x.creds.res || '').trim().slice(0, 128)
         if (std || res) rec.creds = { std, res }
       }
-      if (x.usage && typeof x.usage === 'object' && !Array.isArray(x.usage)) {
-        const up = Math.max(0, Math.round(Number(x.usage.up) || 0))
-        const down = Math.max(0, Math.round(Number(x.usage.down) || 0))
-        const total = Math.max(0, Math.round(Number(x.usage.total) || 0))
-        const expire = Math.max(0, Math.round(Number(x.usage.expire) || 0))
-        if (Number.isFinite(up) && Number.isFinite(down) && Number.isFinite(total) && Number.isFinite(expire)) {
-          rec.usage = { up, down, total, expire }
-        }
+      if (x.usage != null) {
+        const u = sanitizeUsage(x.usage)
+        if (!u) return json({ ok: false, msg: `成员「${name}」的流量用量 usage 格式或数值不合法` }, 400)
+        // 不限流成员（total <= 0）不输出 Subscription-Userinfo，省略 rec.usage 避免波动用量无意义消耗 KV 写入配额
+        if (u.total > 0) rec.usage = u
       }
       clean.push(rec)
     }
@@ -2480,13 +2501,14 @@ async function internalRoute(req, url) {
       }
     }
 
-    await kvPut('profiles', clean)
+    const nextRaw = JSON.stringify(clean)
+    if (nextRaw !== JSON.stringify(before)) await CONF.put('profiles', nextRaw)
     for (const x of before) {
       if (x && x.id && !seenIds.has(x.id)) {
         await CONF.delete('hits:' + x.id)
       }
     }
-    const hash = await sha256(JSON.stringify(clean))
+    const hash = await sha256(nextRaw)
     return json({ ok: true, count: clean.length, hash, migratedHits: migratedNewIds.size })
   }
 
@@ -7549,7 +7571,7 @@ function openPreviewModal(title, queryParam){
     return (cache[f] = { ok: true, f, body: r.body, name: r.filename, top: 0, left: 0,
       html: hlCode(cut ? show.slice(0, 400000) + '\\n…（太长，只显示前 400KB，完整内容请下载）' : show, r.fmt),
       stats: [\`\${r.nodes} 个节点\`, r.fmt === 'share' ? '' : \`\${r.policies} 条策略\`, \`\${show.split('\\n').length} 行\`, fmtBytes(r.bytes),
-        u && +u.total ? \`流量 \${fmtSize(+u.total - (+u.upload||0) - (+u.download||0))} / \${fmtSize(+u.total)}\` : '', note]
+        u && +u.total ? \`流量 \${fmtSize(Math.max(0, +u.total - (+u.upload||0) - (+u.download||0)))} / \${fmtSize(+u.total)}\` : '', note]
         .filter(Boolean).map(s => \`<span>\${esc(s)}</span>\`).join('') })
   }))
   let seq = 0
